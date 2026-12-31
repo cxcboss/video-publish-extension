@@ -3,34 +3,47 @@ name: Build Windows App
 on:
   push:
     branches: [main]
-    paths: ['win_app/**', '.github/workflows/build-windows.yml']
+    paths: ['win_app/**', 'chrome-extension/**', 'local-server/**', 'scripts/**', '.github/workflows/build-windows.yml']
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Verify bundled sources and versions
+        run: node scripts/check-assets.mjs
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.0'
+          flutter-version: '3.38.9'
           channel: stable
-
-      - name: Disable Flutter analytics
-        run: flutter config --no-analytics
-
       - name: Install dependencies
         working-directory: win_app
         run: flutter pub get
-
+      - name: Test updater
+        working-directory: win_app
+        run: flutter test
       - name: Build Windows
         working-directory: win_app
         run: flutter build windows --release
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Bundle Node and server dependencies
+        shell: bash
+        run: |
+          release=win_app/build/windows/x64/runner/Release
+          bash scripts/package-runtime.sh "$release" "$release/data/flutter_assets/assets/local-server"
+      - name: Build and test Windows installer
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v7
         with:
           name: video-publisher-windows
-          path: win_app/build/windows/x64/runner/Release/
+          path: dist/*-setup.exe
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7
