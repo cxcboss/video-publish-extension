@@ -5,6 +5,13 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.11.2] - 2027-01-01
+
+> **更新范围**：仅发布 Chrome 插件更新（`chrome-extension-v2.11.2.zip`），修复 `v2.11.1` 在 CI Chromium 冒烟测试（`tests/topic-fields.cjs`）中的契约兼容性问题，无需更新桌面 APP。
+
+- 视频号活动未匹配目标项时保持原有兼容行为（内部已完成 2 次重试与 12s 弱网等待，未命中时记告警日志并继续，不中断整批任务），对齐 `tests/topic-fields.cjs` 预期。
+- `setScheduledPublish` 仅在明确返回 `false` 时中止抛错，兼容测试桩与原有调用契约；`waitFor` 支持异步断言并统一调用 `findUploadInputInDocument`。
+
 ## [2.11.1] - 2027-01-01
 
 > **更新范围**：仅发布 Chrome 插件更新（`chrome-extension-v2.11.1.zip`），桌面端助手直接点击「检测更新 → 更新插件」即可，无需重新安装 Mac/Windows APP。

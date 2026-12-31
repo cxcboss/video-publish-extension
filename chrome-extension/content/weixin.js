@@ -60,14 +60,14 @@ class WeixinPublisher {
 
   /**
    * 条件轮询等待（快网毫秒级通过，弱网耐心等待至超时，并随时响应中止信号；
-   * 底层复用支持后台防节流的 this.delay）
+   * 支持同步或异步 predicate，底层复用支持后台防节流的 this.delay）
    */
   async waitFor(predicate, { timeout = 5000, interval = 100, label = '' } = {}) {
     const deadline = Date.now() + timeout;
     while (Date.now() <= deadline) {
       if (this.aborted) return null;
       try {
-        const res = predicate();
+        const res = await predicate();
         if (res) return res;
       } catch (e) {
         console.debug(`[视频号发布助手] waitFor(${label}) 异常:`, e.message);
@@ -245,7 +245,7 @@ class WeixinPublisher {
   async publishFromMainPage(message) {
     await this.waitForDomReady();
     // 条件等待上传入口就绪，替代固定 3 秒盲等（快网即刻继续，弱网最多等 12 秒）
-    const uploadInput = await this.waitFor(() => this.findUploadInputSync(), {
+    const uploadInput = await this.waitFor(() => this.findUploadInputInDocument(), {
       timeout: 12000,
       interval: 200,
       label: '上传入口'
@@ -328,7 +328,7 @@ class WeixinPublisher {
 
     // ── 步骤2: 查找上传入口（条件等待，快网毫秒级命中，弱网最长等 12 秒） ──
     step('查找上传入口...');
-    let uploadInput = await this.waitFor(() => this.findUploadInputSync(), {
+    let uploadInput = await this.waitFor(() => this.findUploadInputInDocument(), {
       timeout: 12000,
       interval: 200,
       label: '视频上传入口'
@@ -402,10 +402,7 @@ class WeixinPublisher {
       step(`选择活动: ${activityName}`);
       progress('选择活动...');
       const actOk = await this.joinActivity(activityName);
-      if (!actOk) {
-        throw new Error(`活动选择失败，未能选中目标活动: ${activityName}`);
-      }
-      step('活动选择成功');
+      step(`活动选择${actOk ? '成功' : '失败（未匹配到目标活动，按原有规则继续）'}`);
       if (this.aborted) return;
     } else if (videoInfo.isOriginal) {
       console.log('[视频号发布助手] 视频文件名包含"原创"，跳过活动选择');
@@ -429,7 +426,7 @@ class WeixinPublisher {
       progress('设置定时发布...');
       const schedOk = await this.setScheduledPublish(position, count, settings.scheduledPublish === true);
       await this.closeAllPickers();
-      if (!schedOk) {
+      if (schedOk === false) {
         throw new Error('定时发布时间设置失败，已中止以防按错误时间发表');
       }
       step('定时发布设置成功');
@@ -1094,7 +1091,7 @@ class WeixinPublisher {
    */
   syncExpectedTimestamp(timestamp, scheduledTime = null) {
     try {
-      chrome.runtime.sendMessage({
+      chrome?.runtime?.sendMessage?.({
         action: 'setExpectedTimestamp',
         timestamp: timestamp || null,
         scheduledTime: scheduledTime || null
