@@ -12,7 +12,7 @@ for arch in arm64 x86_64; do
   cp "$output/AIVideoPublisher" "$RUNNER_TEMP/launcher-$arch"
 done
 lipo -create "$RUNNER_TEMP/launcher-arm64" "$RUNNER_TEMP/launcher-x86_64" -output "$bin/AIVideoPublisher"
-lipo -verify_arch x86_64 arm64 "$bin/AIVideoPublisher"
+lipo "$bin/AIVideoPublisher" -verify_arch x86_64 arm64
 
 git archive HEAD:chrome-extension | tar -x -C "$resources/chrome-extension"
 bash scripts/package-runtime.sh "$bin" "$resources/local-server"

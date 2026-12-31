@@ -39,7 +39,7 @@ case "$RUNNER_OS" in
     done
     cp "$work/node-$version-darwin-arm64/LICENSE" "$service/NODE-LICENSE.txt"
     lipo -create "$work"/node-*-darwin-*/bin/node -output "$bin/node"
-    lipo -verify_arch x86_64 arm64 "$bin/node"
+    lipo "$bin/node" -verify_arch x86_64 arm64
     codesign --force --sign - "$bin/node"
     ;;
   *) echo "Unsupported target: $RUNNER_OS" >&2; exit 1 ;;

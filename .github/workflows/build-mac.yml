@@ -10,7 +10,7 @@ on:
         description: '构建机架构（两种环境都生成通用 DMG）'
         type: choice
         options: [macos-26, macos-26-intel]
-        default: macos-26
+        default: macos-26-intel
   workflow_call:
 
 permissions:
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build-mac:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

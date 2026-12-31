@@ -53,7 +53,7 @@ gh release create "$tag" "$zip" --verify-tag --title "$tag" --generate-notes
 
 ## 桌面安装包
 
-发布 Release 后，`Attach desktop installers` 比对版本和 Windows 资源，执行 Node.js 测试、Chromium 扩展加载、两端更新器测试和原生构建。安装包内置 Node.js 和锁定的生产依赖。Windows 还附带 VC++ 运行库。构建会从挂载的 DMG 和静默安装的 Windows 目录启动服务，运行接口测试。
+发布 Release 后，`Test and release` 比对版本和 Windows 资源，执行 Node.js 测试、Chromium 扩展加载、两端更新器测试和原生构建。安装包内置 Node.js 和锁定的生产依赖。Windows 还附带 VC++ 运行库。构建会从挂载的 DMG 和静默安装的 Windows 目录启动服务，运行接口测试。
 
 所有检查通过后，只有上传任务获得 `contents: write` 权限，追加以下两个附件。
 
@@ -63,12 +63,12 @@ gh release create "$tag" "$zip" --verify-tag --title "$tag" --generate-notes
 | `video-publisher-vX.Y.Z-mac-universal.dmg` | macOS 13+，Intel 和 Apple 芯片 |
 
 - 普通分支构建、单独运行 `Build Mac App` 或 `Build Windows App` 只会创建保留 7 天的测试产物。单独推送标签不会创建 Release。
-- 如需补发，选择 Actions → Attach desktop installers → Run workflow，选择构建源码所在分支或标签，并填入**已有** Release 标签。两者版本号必须一致。原插件 ZIP 必须已存在，上传脚本不会替换任何已有附件，也不会改动版本说明或标签。
+- 如需补发，选择 Actions → Test and release → Run workflow，选择构建源码所在分支或标签，并填入**已有** Release 标签。两者版本号必须一致。原插件 ZIP 必须已存在，上传脚本不会替换任何已有附件，也不会改动版本说明或标签。
 - 若构建失败，可在 Actions 查看失败步骤并重跑。更新 Node.js 时应同时核对 `scripts/package-runtime.sh` 中的版本和三个官方归档的 SHA-256。
 - 目前使用 macOS 本地签名（ad hoc），没有 Developer ID 公证或 Windows 发布者签名。升级 App 前先停止服务并退出旧版本，插件、发布历史和重发队列存放在用户目录。
 
 ```bash
-gh run list --workflow release.yml --limit 3
+gh run list --workflow test.yml --limit 3
 gh release view "$tag" --json url,assets --jq '.url, .assets[].name'
 ```
 
