@@ -69,7 +69,11 @@ module.exports = async function testTopicFields(context, extension) {
         }
         field.textContent = '';
         await p.doUpload(input, { videos: [{ name: '123.mp4' }], videoIndex: 0, totalVideos: 1,
-          settings: { ...manual, customTopicsEnabled: true, customTopics: custom } });
+          settings: { ...manual, declareOriginal: true, customTopicsEnabled: true, customTopics: custom } });
+        field.textContent = '';
+        await p.publishSingleVideo({ name: '01-小游戏-保留活动.mp4' }, { declareOriginal: true }, '/test', 0, 1);
+        field.textContent = '';
+        await p.publishSingleVideo({ name: '普通.mp4' }, { declareOriginal: false }, '/test', 0, 1);
       }
       // 真正的按钮查找与点击，在本地空白页面验证授权、拒绝、按钮缺失三种情况。
       const submit = document.createElement('button');
@@ -112,12 +116,13 @@ module.exports = async function testTopicFields(context, extension) {
     const searches = ['测试', '测试', '原活动', ...Array(3).fill('夏日活动推广'),
       platform === 'douyin' ? '抖音专属' : '视频号专属'];
     if (platform === 'weixin') {
-      texts.push(defaultText, defaultText, custom);
-      searches.push('夏日活动推广');
+      texts.push(defaultText, defaultText, custom, defaultText, defaultText);
+      searches.push('夏日活动推广', '保留活动');
       assert.equal(results.calls[8][1], false);
       assert.equal(results.calls[9][1], true);
       assert.equal(results.calls[9][2], true);
-      assert.equal(results.originalCount, 1);
+      // 003、004 和两个文件名带“原创”的视频，以及强制勾选的两个普通视频。
+      assert.equal(results.originalCount, 6);
     }
     assert.deepEqual(results.searches, searches);
     assert.deepEqual(results.calls.map(r => r[0]), texts);

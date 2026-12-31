@@ -44,6 +44,11 @@
     return { activityName: filenameActivity(name), isOriginal: name.includes('原创') };
   }
 
+  // 队列提示和执行共用规则。旧任务没有开关时仍按文件名识别。
+  function shouldDeclareOriginal(videoName, settings) {
+    return settings?.declareOriginal === true || parseWeixinVideoName(videoName).isOriginal;
+  }
+
   // 手动填写的是完整搜索词，不套用文件名中的前缀、扩展名或“推广”后缀规则。
   function customActivityName(settings, platform) {
     const split = settings?.splitActivityEnabled === true;
@@ -120,6 +125,7 @@
     MIME_BY_EXT,
     parseTaskFromName,
     parseWeixinVideoName,
+    shouldDeclareOriginal,
     customActivityName,
     taskKey,
     publishTasks,

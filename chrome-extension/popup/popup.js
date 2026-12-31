@@ -342,12 +342,14 @@ class PopupController {
     c.innerHTML = this.taskQueue.map((v, i) => {
       const status = this.videoStatuses[i] || 'pending';
       const isSkipped = status === 'skipped';
+      const original = v.platform === 'weixin' && VPEPure.shouldDeclareOriginal(v.name, this.queueSettings);
       const retries = this.videoRetries[i] || 0;
       const showConfirm = this.isPublishing && this.skipConfirmIndex === i;
       return `<div class="queue-item${isSkipped ? ' skipped' : ''}" data-index="${i}">
         <span class="dot ${status}"></span>
         <span class="queue-platform">${platformLabel(v.platform)}</span>
-        <span class="queue-name">${i+1}. ${this.escapeHtml(v.name)}</span>
+        <span class="queue-name" title="${this.escapeHtml(v.name)}">${i+1}. ${this.escapeHtml(v.name)}</span>
+        ${v.platform === 'weixin' ? `<span class="queue-original${original ? ' yes' : ''}">${original ? '声明原创' : '不声明原创'}</span>` : ''}
         ${retries > 0 ? `<span class="queue-retry">重试${retries}次</span>` : ''}
         ${isSkipped ? '<span class="queue-status">已跳过</span>' : ''}
         ${status === 'unpublished' ? '<span class="queue-status">未发布</span>' : ''}
@@ -588,6 +590,7 @@ class PopupController {
     };
 
     this.taskQueue = tasks;
+    this.queueSettings = settings;
     this.videoStatuses = tasks.map(() => 'pending');
     this.videoRetries = [];
     this.skipConfirmIndex = -1;
@@ -659,6 +662,7 @@ class PopupController {
         const s = await chrome.runtime.sendMessage({ action: 'getPublishState' });
         if (this.stopping || before !== this.isPublishing || this.finishTimer) return;
         if (s?.isPublishing && !this.isPublishing) {
+          this.queueSettings = s.settings;
           this.taskQueue = s.videos.map(v => ({ ...v, platform: v.platform || s.platform }));
           this.restoreSelection(this.taskQueue);
           const records = new Map(s.publishRecords.map(r => [VPEPure.taskKey({ name: r.videoName, platform: r.platform }), r.status]));

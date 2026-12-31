@@ -124,3 +124,11 @@ test('多选保留视频顺序，两个平台的定时从各自第一条开始�
   assert.deepEqual(rest.map(P.taskKey), tasks.slice(1).map(P.taskKey));
   assert.strictEqual(rest[0].platformTotal, 1);
 });
+
+test('视频号全部原创开启时不挑文件名，关闭或恢复旧任务时按原文件名判断', () => {
+  for (const [name, marked] of [['原创-短片.mp4', true], ['001-小游戏-任务.mp4', false], ['002原创.mp4', true]]) {
+    assert.equal(P.shouldDeclareOriginal(name, { declareOriginal: true }), true);
+    assert.equal(P.shouldDeclareOriginal(name, { declareOriginal: false }), marked);
+    assert.equal(P.shouldDeclareOriginal(name, {}), marked);
+  }
+});

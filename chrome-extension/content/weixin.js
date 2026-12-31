@@ -236,7 +236,7 @@ class WeixinPublisher {
    * 5. 填写描述文案 + 话题标签
    * 6. 设置位置为"不显示位置"
    * 7. 选择活动（如果文件名含"小游戏-xxx"）
-   * 8. 声明原创（如果文件名含"原创"）
+   * 8. 全部声明原创，或按文件名中的“原创”标记判断
    * 9. 设置定时发布（如果开启）
    * 10. 点击发布
    * 11. 等待发布完成，检测页面跳转
@@ -335,7 +335,7 @@ class WeixinPublisher {
     }
 
     // ── 声明原创 ──
-    if (videoInfo.isOriginal && settings.declareOriginal !== false) {
+    if (VPEPure.shouldDeclareOriginal(video.name, settings)) {
       step('声明原创...');
       progress('声明原创...');
       const origOk = await this.declareOriginal();

@@ -196,6 +196,8 @@ async function main() {
     const flow = await page.evaluate(() => window.testFlow);
     assert.deepEqual(flow.videos.map(v => v.platform), ['douyin', 'weixin']);
     assert.equal(flow.settings.declareOriginal, false);
+    assert.equal(await page.locator('.queue-original').count(), 1);
+    assert.equal(await page.innerText('.queue-original'), '不声明原创');
     assert.equal(flow.settings.autoShutdown, false);
     assert.equal(flow.settings.splitActivityEnabled, true);
     assert.equal(flow.settings.customActivityEnabled, false);
@@ -205,6 +207,13 @@ async function main() {
     assert.equal(flow.settings.retryFailure, true);
     assert.equal(await page.locator('.queue-item').count(), 2);
     assert.equal(await page.isVisible('#video-list'), false);
+    await page.click('#publish-btn');
+    await page.waitForSelector('#queue-section', { state: 'hidden' });
+    await page.click('#declare-original + .toggle-switch');
+    await page.click('#publish-btn');
+    await page.waitForSelector('.queue-original.yes');
+    assert.equal(await page.innerText('.queue-original'), '声明原创');
+    assert.equal(await page.locator('.queue-original').count(), 1);
     await page.click('#publish-btn');
     assert.deepEqual(errors, []);
     await require('./topic-fields.cjs')(context, extension);

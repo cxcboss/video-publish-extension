@@ -165,7 +165,12 @@ body {
 .queue-item .dot.error { background: var(--dot-off); }
 .queue-item .dot.publishing { background: #FFC107; animation: pulse 1s infinite; }
 .queue-item .dot.skipped { background: var(--text-3); opacity: 0.4; }
-.queue-item .queue-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-original { flex-shrink: 0; margin-left: 5px; padding: 2px 5px; border-radius: 5px; font-size: 10px; color: var(--text-2); background: var(--border); }
+.queue-original.yes { color: #087246; background: #d6f4dd; }
+@media (prefers-color-scheme: dark) {
+  .queue-original.yes { color: #84eab6; background: #124632; }
+}
+.queue-item .queue-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-item .queue-status { font-size: 10px; color: var(--text-3); margin-left: 4px; flex-shrink: 0; }
 
 .queue-item.skipped { opacity: 0.35; }
