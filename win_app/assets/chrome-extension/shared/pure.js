@@ -83,6 +83,87 @@
   }
 
   /**
+   * 格式化 Date 对象为 YYYY-MM-DD HH:MM
+   */
+  function formatDateTime(date) {
+    const p = v => String(v).padStart(2, '0');
+    return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`;
+  }
+
+  /**
+   * 解析日期时间字符串（支持 "YYYY-MM-DD HH:MM" 或 "YYYY-MM-DDTHH:MM"）
+   * 返回 { year, month, day, hour, minute, formatted, timestamp } 或 null
+   */
+  function parseDateTimeStr(str) {
+    const m = String(str || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})[\sT](\d{1,2}):(\d{1,2})/);
+    if (!m) return null;
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    const hourNum = parseInt(m[4], 10);
+    const minNum = parseInt(m[5], 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hourNum < 0 || hourNum > 23 || minNum < 0 || minNum > 59) {
+      return null;
+    }
+    const d = new Date(year, month - 1, day, hourNum, minNum, 0, 0);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+      return null;
+    }
+    const p = v => String(v).padStart(2, '0');
+    return {
+      year,
+      month,
+      day,
+      hour: p(hourNum),
+      minute: p(minNum),
+      formatted: formatDateTime(d),
+      timestamp: d.getTime()
+    };
+  }
+
+  /**
+   * 解析微信日历头部年月文本（如 "2027年 01月"、"2027年1月"、"2027-01"）
+   * 返回 { year, month } 或 null
+   */
+  function parsePickerYearMonth(text) {
+    const s = String(text || '').trim();
+    const cn = s.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/);
+    if (cn) return { year: parseInt(cn[1], 10), month: parseInt(cn[2], 10) };
+    const iso = s.match(/(\d{4})-(\d{1,2})/);
+    if (iso) return { year: parseInt(iso[1], 10), month: parseInt(iso[2], 10) };
+    return null;
+  }
+
+  /**
+   * 比较目标年月与当前年月相差的月数（>0 向后翻月，<0 向前翻月，0 当月）
+   * 避免仅比较月份导致跨年（如 12 月 → 次年 1 月）翻错方向
+   */
+  function compareYearMonth(curYear, curMonth, targetYear, targetMonth) {
+    return (targetYear - curYear) * 12 + (targetMonth - curMonth);
+  }
+
+  /**
+   * 确保定时发布时间仍在未来且至少领先当前 minLeadMinutes 分钟
+   * 防止大视频上传耗时较长导致预设时间过期而被平台日期选择器禁用
+   * 返回 { scheduledTime, adjusted, timestamp } 或 null
+   */
+  function ensureFutureScheduleTime(scheduledTimeStr, minLeadMinutes = 5, nowMs = Date.now()) {
+    const parsed = parseDateTimeStr(scheduledTimeStr);
+    if (!parsed) return null;
+    const minMs = nowMs + Math.max(0, minLeadMinutes) * 60 * 1000;
+    if (parsed.timestamp >= minMs) {
+      return { scheduledTime: parsed.formatted, adjusted: false, timestamp: parsed.timestamp };
+    }
+    const safeMs = Math.ceil(minMs / 60000) * 60000;
+    const safeDate = new Date(safeMs);
+    return {
+      scheduledTime: formatDateTime(safeDate),
+      adjusted: true,
+      timestamp: safeDate.getTime()
+    };
+  }
+
+  /**
    * 计算定时发布时间（格式 YYYY-MM-DD HH:MM）
    * - 有基准时间（用户设定）：第一个视频用基准时间，后续每个视频累加 40~88 分钟随机间隔
    * - 无基准时间：第一个视频在当前时间 +5~15 分钟
@@ -91,7 +172,8 @@
     let baseTime;
     const baseStr = originalScheduledTime || null;
     if (baseStr) {
-      baseTime = new Date(baseStr);
+      const parsed = parseDateTimeStr(baseStr);
+      baseTime = parsed ? new Date(parsed.timestamp) : new Date(String(baseStr).replace(' ', 'T'));
     } else {
       baseTime = new Date();
       if (videoIndex === 0 && firstVideoScheduled) {
@@ -101,8 +183,7 @@
     for (let i = 0; i < videoIndex; i++) {
       baseTime.setMinutes(baseTime.getMinutes() + 40 + Math.floor(Math.random() * 49));
     }
-    const p = v => String(v).padStart(2, '0');
-    return `${baseTime.getFullYear()}-${p(baseTime.getMonth() + 1)}-${p(baseTime.getDate())} ${p(baseTime.getHours())}:${p(baseTime.getMinutes())}`;
+    return formatDateTime(baseTime);
   }
 
   /**
@@ -130,6 +211,11 @@
     taskKey,
     publishTasks,
     topicText,
+    formatDateTime,
+    parseDateTimeStr,
+    parsePickerYearMonth,
+    compareYearMonth,
+    ensureFutureScheduleTime,
     calculateScheduledTime,
     waitSecondsForFileSize,
     mimeForName

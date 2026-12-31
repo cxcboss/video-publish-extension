@@ -285,3 +285,15 @@ test('Windows 仅全部成功且本次显式开启才申请倒计时，Mac、失
     if (testCase === 'mac') assert.equal(calls.length, 0);
   }
 });
+
+test('setExpectedTimestamp 同步定时时间与顺延结果，不定时任务可显式清空防止残留', async () => {
+  const { state, listeners } = await startWorker(queue('filling'));
+  const send = msg => new Promise(resolve => listeners.message(msg, { tab: { id: 42 } }, resolve));
+
+  await send({ action: 'setExpectedTimestamp', timestamp: 1799115000000, scheduledTime: '2027-01-05 10:10' });
+  assert.equal(state.expectedTimestamp, 1799115000000);
+  assert.equal(state.taskScheduledTime, '2027-01-05 10:10');
+
+  await send({ action: 'setExpectedTimestamp', timestamp: null });
+  assert.equal(state.expectedTimestamp, null);
+});

@@ -350,7 +350,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     }
     case 'setExpectedTimestamp':
-      publishState.expectedTimestamp = message.timestamp;
+      publishState.expectedTimestamp = message.timestamp || null;
+      if (message.scheduledTime && sender.tab && isCurrent(publishState, sender.tab.id)) {
+        publishState.taskScheduledTime = message.scheduledTime;
+      }
+      persistState();
       sendResponse({ success: true });
       break;
     case 'douyinPublishDone':

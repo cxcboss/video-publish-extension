@@ -132,3 +132,52 @@ test('视频号全部原创开启时不挑文件名，关闭或恢复旧任务�
     assert.equal(P.shouldDeclareOriginal(name, {}), marked);
   }
 });
+
+test('parseDateTimeStr: 解析合法与非法日期时间', () => {
+  const parsed = P.parseDateTimeStr('2027-01-05 09:05');
+  assert.strictEqual(parsed.year, 2027);
+  assert.strictEqual(parsed.month, 1);
+  assert.strictEqual(parsed.day, 5);
+  assert.strictEqual(parsed.hour, '09');
+  assert.strictEqual(parsed.minute, '05');
+  assert.strictEqual(parsed.formatted, '2027-01-05 09:05');
+
+  const parsedT = P.parseDateTimeStr('2027-2-1T1:5');
+  assert.strictEqual(parsedT.formatted, '2027-02-01 01:05');
+
+  assert.strictEqual(P.parseDateTimeStr('2027-02-30 10:00'), null);
+  assert.strictEqual(P.parseDateTimeStr('2027-01-01 25:00'), null);
+  assert.strictEqual(P.parseDateTimeStr('invalid'), null);
+});
+
+test('parsePickerYearMonth & compareYearMonth: 跨月与跨年计算', () => {
+  assert.deepStrictEqual(P.parsePickerYearMonth('2027年 01月'), { year: 2027, month: 1 });
+  assert.deepStrictEqual(P.parsePickerYearMonth('2026年12月'), { year: 2026, month: 12 });
+  assert.deepStrictEqual(P.parsePickerYearMonth('2027-02'), { year: 2027, month: 2 });
+  assert.strictEqual(P.parsePickerYearMonth('无效文本'), null);
+
+  assert.strictEqual(P.compareYearMonth(2027, 1, 2027, 1), 0);
+  assert.strictEqual(P.compareYearMonth(2027, 1, 2027, 2), 1);
+  assert.strictEqual(P.compareYearMonth(2027, 2, 2027, 1), -1);
+  // 跨年（2026-12 → 2027-01 必须为 +1，不能翻反方向）
+  assert.strictEqual(P.compareYearMonth(2026, 12, 2027, 1), 1);
+  assert.strictEqual(P.compareYearMonth(2027, 1, 2026, 12), -1);
+});
+
+test('ensureFutureScheduleTime: 过期/临近时间自动安全顺延', () => {
+  const now = new Date(2027, 0, 1, 10, 0, 20).getTime();
+
+  const ok = P.ensureFutureScheduleTime('2027-01-01 10:30', 5, now);
+  assert.strictEqual(ok.adjusted, false);
+  assert.strictEqual(ok.scheduledTime, '2027-01-01 10:30');
+
+  const expired = P.ensureFutureScheduleTime('2027-01-01 09:50', 5, now);
+  assert.strictEqual(expired.adjusted, true);
+  assert.strictEqual(expired.scheduledTime, '2027-01-01 10:06');
+
+  const tooClose = P.ensureFutureScheduleTime('2027-01-01 10:03', 5, now);
+  assert.strictEqual(tooClose.adjusted, true);
+  assert.strictEqual(tooClose.scheduledTime, '2027-01-01 10:06');
+
+  assert.strictEqual(P.ensureFutureScheduleTime('bad-date', 5, now), null);
+});

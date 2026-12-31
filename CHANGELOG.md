@@ -5,6 +5,58 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.11.1] - 2027-01-01
+
+> **更新范围**：仅发布 Chrome 插件更新（`chrome-extension-v2.11.1.zip`），桌面端助手直接点击「检测更新 → 更新插件」即可，无需重新安装 Mac/Windows APP。
+
+### 严重 Bug 修复（基于视频号真实发表页抓包与 DOM 实测）
+
+1. **活动搜索命中完全不相关结果（并发请求竞态覆盖）**
+   - **根因**：视频号 `mp-search` 的 `@input="handleInputQuery"` 直接请求 `post_search_event`，**0 防抖且无旧请求取消/序号校验**，谁晚回来谁直接覆盖下拉列表。旧代码先清空触发 `query=""` 再每 `120ms` 逐字触发 `input`（`"便"` → `"便当"` → `"便当小"` → `"便当小家"`）；单字查询命中全站海量活动、耗时显著高于完整词（实测 `"便"` 耗时 `1859ms`，`"便当小家"` 耗时 `1201ms`），旧响应晚到将正确列表覆盖成无关单字结果。
+   - **修复**：改为**一次性写入完整关键词并仅派发 1 次 `input` 事件**（`searchRequests = 1`），监听 `.search-loading` 出现/消失与列表变化（弱网最长等 12s），按「微信小游戏+精确名 → 微信小游戏+包含 → 任意匹配」优先级选择。
+   - **连带修复**：
+     - 活动搜索框实测宽 `508px`，删除旧版 `r.width < 500` 兜底（此前会跳过真搜索框、误选 `334px` 短标题框），改为精准定位 `.activity-filter-wrap input[placeholder*="搜索活动"]`。
+     - 收紧结果验证：移除 `|| displayText.includes('小游戏')` 及 `else { return true }` 宽松放行，必须严格包含目标活动名才通过；失败时抛出错误进入安全阶段重试，防止漏挂活动错发。
+
+2. **定时发布日期/时间选择错乱（7 处叠加缺陷）**
+   - **根因**：
+     1. 日历单元格 `<a>` 文本无前导零（`"1"~"9"`），旧代码拿补零字符串 `"01"~"09"` 严格比对，**每月 1~9 号永远选不中**。
+     2. 跨月灰字/禁用类（`weui-desktop-picker__faded` / `weui-desktop-picker__disabled`）挂在子元素 `<a>` 而非 `<td>` 上，旧代码查 `td.className` 失效，选 `27~31` 号会误点第一行上月禁用日期。
+     3. 旧版 `getCurrentMonth` 只比月份忽略年份，**跨年（如 12 月 → 次年 1 月）会往回翻错方向**；且表头年月为两个独立 `<span>`（`"2027年" "01月"`），翻月按钮类名为 `weui-desktop-btn__icon__left` / `__right`。
+     4. 旧代码把小时列 `<ol class="weui-desktop-picker__time__hour">` 与分钟列 `<ol class="weui-desktop-picker__time__minute">` 混在一起遍历，且两个独立 `if` 非互斥，导致 `hour === minute`（如 `10:10`）或 `minute > hour && minute <= 23`（如 `04:15`、`09:20`）在小时列重复误点、分钟不生效。
+     5. 视频号 `mp-date-picker` **无确定按钮**，仅在 `mp-time-picker` 触发 `picker-hide`（关闭内层时间面板）时才调用 `handleTimeSelect` 将时间提交到 `postStore.effectiveTime`。
+     6. 未检查 `weui-desktop-picker__disabled` 与 `.pub-time-err-tip` 错误提示，也未校验外层输入框最终值。
+     7. `background.js` 更新 `expectedTimestamp` 时未持久化到 `storage.session` 且未同步更新校准后的 `taskScheduledTime`。
+   - **修复与安全兜底**：
+     - 在 `shared/pure.js` 新增 `formatDateTime` / `parseDateTimeStr` / `parsePickerYearMonth` / `compareYearMonth` / `ensureFutureScheduleTime` 并补齐单元测试。
+     - 若因大视频上传耗时长导致预设时间已过期或不足 5 分钟，自动顺延至当前 `+5 分钟`（向上取整分钟）并同步更新 `background.js` 拦截时间戳与 `taskScheduledTime`。
+     - 按 `(year*12+month)` 翻页、过滤 `<a>` 的 `faded`/`disabled` 整数匹配日期、分列独立选时与分（含临界禁用顺延兜底）、显式关闭内层时间面板触发 `picker-hide` 提交、最终严格校验外层输入框文本且无报错提示；同时保留 `background.js` 拦截 `post_create` 改写 `effectiveTime` 作为双保险，不定时任务显式清空 `expectedTimestamp`。
+
+3. **原创声明假阳性与点击禁用按钮**
+   - **根因**：
+     1. 点击外层原创复选框打开弹窗的瞬间，原生 `input.checked` 就会被浏览器切为 `true`（即使在弹窗点「取消」仍为 `true`），旧代码查 `checkbox.checked` 造成假阳性。
+     2. 弹窗条款 `<label>` 文本为空（文案在兄弟 `.protocol-text` 中），导致第一轮 10 次重试白白空耗 ~4 秒；且页面存在 2 个 `.original-proto-wrapper`（其中 1 个隐藏），旧兜底不判可见性可能误勾隐藏复选框。
+     3. WeUI 禁用按钮使用 `weui-desktop-btn_disabled` 类名而非原生 `btn.disabled`（原生属性恒为 `false`），旧代码直接点击灰色「声明原创」按钮并误判成功。
+   - **修复与安全兜底**：以 `.declare-original-checkbox .ant-checkbox-checked` 且弹窗已关闭作为唯一真实已声明判定；仅在当前可见弹窗内勾选条款，等待「声明原创」按钮去除 `weui-desktop-btn_disabled` 后再点击并验证终态；失败前自动关闭滞留弹窗再重试。
+
+4. **位置选择“不显示位置”点错静态标签且无验证**
+   - **根因**：旧代码 `(className.includes('location') || text === '位置') && text.length < 20` 首个命中静态标签 `<div class="label">位置</div>`（点不开下拉），随后点隐藏 `.location-item` 且无终态验证。
+   - **修复**：精准点击 `.post-position-wrap .position-display-wrap` → 条件等待 `.location-filter-wrap` 展开 → 点击可见「不显示位置」`.option-item` → 校验显示文本为「不显示位置」且下拉关闭。
+
+5. **上传完成检测查错文档 + 发表按钮缺少 WeUI 禁用态门禁**
+   - **根因**：`waitForUploadComplete` 只查主 `document`（`wujie-app` 表单全在 `shadowRoot` 内，主文档匹配恒为 0），每次都硬等满超时秒数；`clickPublish` 未检查 `weui-desktop-btn_disabled`，弱网上传未完成时会直接点灰按钮并锁死 `clickedPublish = true`（禁止重试）。
+   - **修复**：`waitForUploadComplete` 改为轮询 `wujie-app` `shadowRoot` 的上传进度/视频预览/发表按钮就绪状态；`clickPublish` 点击前增加解除 `weui-desktop-btn_disabled` 门禁（最长等 60s），超时仍禁用绝不点击、绝不调用 `beginSubmit` 锁死提交，安全上报失败交由 `background` 重试。
+   - **连带修复**：`fillDescription` 与 `clearShortTitleInput` 补充过滤新版短标题占位符「填写短标题」；`closeAllPickers` 改为定向关闭日期/活动/位置弹层，不再盲点页面 `.close` 按钮。
+
+### 提速与弱网稳定性优化
+
+- 引入通用条件等待 `waitFor(predicate, { timeout, interval })`（底层复用支持后台标签页防节流的 `delay`）与安全重试 `withRetry`，全面替换无条件长延时（`delay(2000)` / `delay(3000)` / `randomDelay()`），快网毫秒级推进、弱网耐心等待不抢跑。
+- 真机页面实测耗时对比：
+  - 位置切换：`~1000ms` → **`251ms`**
+  - 活动搜索选择：`~8000ms`（且常错） → **`1.5–2.1s`**（仅发 1 次请求，缓存命中 `294ms`）
+  - 原创声明：`~6800ms` → **`254ms`**（脏 `checked` 恢复实测 `255ms`）
+  - 定时发布（8 组跨月/个位日/同数时分/月末/过期顺延全通过）：`~11000ms` → **`425–483ms`**
+
 ## [2.11.0] - 2027-01-01
 
 - 平台可多选。双选时先发抖音再发视频号，定时、重试和恢复进度分别计算。修复拖动排序后取消勾选的视频又被选中的问题。

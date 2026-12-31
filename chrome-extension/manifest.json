@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "视频发布助手",
-  "version": "2.11.0",
+  "version": "2.11.1",
   "description": "支持抖音和视频号的批量发布、定时发布和自定义话题。",
   "permissions": [
     "storage",

@@ -27,8 +27,76 @@ class WeixinPublisher {
   }
 
   randomDelay() {
-    const ms = 300 + Math.floor(Math.random() * 221);
-    return new Promise(resolve => setTimeout(resolve, ms));
+    const ms = 120 + Math.floor(Math.random() * 130);
+    return this.delay(ms);
+  }
+
+  /**
+   * 获取视频号微前端 wujie-app 的 ShadowRoot
+   */
+  getWujieShadow() {
+    const wujieApp = document.querySelector('wujie-app');
+    if (wujieApp?.shadowRoot) return wujieApp.shadowRoot;
+    for (const host of document.querySelectorAll('*')) {
+      if (host.shadowRoot && host.shadowRoot.querySelector('.form-item, .post-activity-wrap, .post-time-wrap, input[type="file"]')) {
+        return host.shadowRoot;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 判断按钮是否处于禁用态
+   * 注意：视频号使用的 WeUI 按钮禁用时仅添加 weui-desktop-btn_disabled 类名，原生 btn.disabled 仍为 false
+   */
+  isButtonDisabled(btn) {
+    if (!btn) return true;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+    const cls = btn.className || '';
+    return cls.includes('weui-desktop-btn_disabled') ||
+           cls.includes('ant-btn-disabled') ||
+           /\bdisabled\b/.test(cls);
+  }
+
+  /**
+   * 条件轮询等待（快网毫秒级通过，弱网耐心等待至超时，并随时响应中止信号；
+   * 底层复用支持后台防节流的 this.delay）
+   */
+  async waitFor(predicate, { timeout = 5000, interval = 100, label = '' } = {}) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() <= deadline) {
+      if (this.aborted) return null;
+      try {
+        const res = predicate();
+        if (res) return res;
+      } catch (e) {
+        console.debug(`[视频号发布助手] waitFor(${label}) 异常:`, e.message);
+      }
+      if (Date.now() >= deadline) break;
+      await this.delay(interval);
+    }
+    if (label) console.log(`[视频号发布助手] 等待超时 (${timeout}ms): ${label}`);
+    return null;
+  }
+
+  /**
+   * 安全步骤重试封装（仅用于点击发布前的填表步骤）
+   */
+  async withRetry(fn, { attempts = 2, retryDelay = 300, label = '' } = {}) {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (this.aborted) return false;
+      try {
+        const ok = await fn(attempt);
+        if (ok) return true;
+      } catch (e) {
+        console.warn(`[视频号发布助手] ${label} 第${attempt}次异常:`, e.message);
+      }
+      if (attempt < attempts && !this.aborted) {
+        console.log(`[视频号发布助手] ${label} 第${attempt}次未通过，准备重试 (${attempt + 1}/${attempts})...`);
+        await this.delay(retryDelay);
+      }
+    }
+    return false;
   }
 
   async serverBaseUrl() {
@@ -176,14 +244,18 @@ class WeixinPublisher {
 
   async publishFromMainPage(message) {
     await this.waitForDomReady();
-    await this.delay(3000);
-    
-    const uploadInput = await this.findUploadInputInDocument();
+    // 条件等待上传入口就绪，替代固定 3 秒盲等（快网即刻继续，弱网最多等 12 秒）
+    const uploadInput = await this.waitFor(() => this.findUploadInputSync(), {
+      timeout: 12000,
+      interval: 200,
+      label: '上传入口'
+    });
+    if (this.aborted) return;
     if (uploadInput) {
       await this.doUpload(uploadInput, message);
       return;
     }
-    
+
     await this.publishSingleVideo(
       message.videos[0],
       message.settings,
@@ -194,14 +266,12 @@ class WeixinPublisher {
   }
 
   async waitForDomReady() {
-    for (let i = 0; i < 60; i++) {
-      const elements = this.getAllElements();
-      if (elements.length > 10) {
-        return true;
-      }
-      await this.delay(500);
-    }
-    return false;
+    const ready = await this.waitFor(() => {
+      const shadow = this.getWujieShadow();
+      if (shadow && shadow.querySelectorAll('*').length > 10) return true;
+      return this.getAllElements().length > 10;
+    }, { timeout: 25000, interval: 250, label: '页面DOM就绪' });
+    return !!ready;
   }
 
   getAllElements() {
@@ -253,13 +323,16 @@ class WeixinPublisher {
     step('等待页面加载...');
     this.reportStage('loading', videoIndex);
     await this.waitForDomReady();
-    await this.delay(2000);
     if (this.aborted) return;
     step('页面加载完成');
 
-    // ── 步骤2: 查找上传入口 ──
+    // ── 步骤2: 查找上传入口（条件等待，快网毫秒级命中，弱网最长等 12 秒） ──
     step('查找上传入口...');
-    let uploadInput = await this.findUploadInputInDocument();
+    let uploadInput = await this.waitFor(() => this.findUploadInputSync(), {
+      timeout: 12000,
+      interval: 200,
+      label: '视频上传入口'
+    });
     if (!uploadInput) {
       uploadInput = await this.simulateDragUpload(videoPath, video.name);
     }
@@ -319,7 +392,8 @@ class WeixinPublisher {
     // ── 设置位置 ──
     step('设置位置...');
     progress('设置位置...');
-    await this.setLocationNone();
+    const locOk = await this.setLocationNone();
+    step(`位置设置${locOk ? '成功' : '失败（已跳过）'}`);
     if (this.aborted) return;
 
     // ── 选择活动 ──
@@ -328,7 +402,10 @@ class WeixinPublisher {
       step(`选择活动: ${activityName}`);
       progress('选择活动...');
       const actOk = await this.joinActivity(activityName);
-      step(`活动选择${actOk ? '成功' : '失败'}`);
+      if (!actOk) {
+        throw new Error(`活动选择失败，未能选中目标活动: ${activityName}`);
+      }
+      step('活动选择成功');
       if (this.aborted) return;
     } else if (videoInfo.isOriginal) {
       console.log('[视频号发布助手] 视频文件名包含"原创"，跳过活动选择');
@@ -350,12 +427,15 @@ class WeixinPublisher {
     if (needSchedule) {
       step('设置定时发布...');
       progress('设置定时发布...');
-      await this.setScheduledPublish(position, count, settings.scheduledPublish === true);
-      await this.delay(1500);
+      const schedOk = await this.setScheduledPublish(position, count, settings.scheduledPublish === true);
       await this.closeAllPickers();
-      await this.delay(500);
-      step('定时发布设置完成');
+      if (!schedOk) {
+        throw new Error('定时发布时间设置失败，已中止以防按错误时间发表');
+      }
+      step('定时发布设置成功');
       if (this.aborted) return;
+    } else {
+      this.syncExpectedTimestamp(null, null);
     }
 
     // ── 点击发布 ──
@@ -367,71 +447,92 @@ class WeixinPublisher {
   }
 
   /**
-   * 动态检测视频上传是否完成
-   * 轮询检查：描述输入框 (contenteditable / textarea / [class*="editor"]) 是否出现
-   * 出现即表示上传完成、表单已加载
-   * 每秒检查一次，最多等待 maxSeconds 秒
+   * 检测当前 wujie shadowRoot 内视频是否已上传完成
+   * 避坑：旧版只查主 document 且以描述框出现为条件（主 document 永远查不到，且新版发布页未上传时描述框也可见）
    */
-  async waitForUploadComplete(maxSeconds) {
-    const maxMs = maxSeconds * 1000;
-    const interval = 1000;
-    let waited = 0;
-    while (waited < maxMs) {
-      const editors = document.querySelectorAll(
-        '[contenteditable="true"], textarea, [class*="editor"], [class*="Editor"], [class*="desc"], [class*="Desc"], [data-placeholder]'
-      );
-      for (const el of editors) {
-        if (el.offsetWidth > 0 && el.offsetHeight > 0) {
-          console.log(`[视频号发布助手] 上传完成检测: ${(waited/1000).toFixed(1)}秒`);
-          return true;
-        }
+  isVideoUploadReadyInShadow(shadow) {
+    if (!shadow) return false;
+    const progressTexts = ['上传中', '转码中', '处理中', '正在上传'];
+    const uploadWrap = shadow.querySelector('.post-upload-wrap, [class*="upload-wrap"], [class*="video-upload"]');
+    if (uploadWrap) {
+      const wrapText = (uploadWrap.textContent || '').trim();
+      if (progressTexts.some(t => wrapText.includes(t)) || /\b\d{1,2}%\b/.test(wrapText)) {
+        return false;
       }
-      await this.delay(interval);
-      waited += interval;
     }
-    console.log(`[视频号发布助手] 上传检测超时: ${maxSeconds}秒`);
+    const publishBtn = this.findPublishButton(shadow);
+    if (publishBtn && !this.isButtonDisabled(publishBtn)) {
+      return true;
+    }
+    const videoEl = shadow.querySelector('video');
+    if (videoEl && this.isElementVisible(videoEl)) {
+      return true;
+    }
+    const dragTip = shadow.querySelector('.ant-upload-drag .upload-tip');
+    if (!dragTip || !this.isElementVisible(dragTip)) {
+      const desc = shadow.querySelector('.input-editor, [contenteditable="true"]');
+      if (desc && this.isElementVisible(desc)) return true;
+    }
     return false;
   }
 
-  async findUploadInputInDocument() {
+  /**
+   * 动态检测视频上传是否完成
+   * 快网下上传一完成立刻返回（400ms 轮询）；弱网下等待进度消失或达到 maxSeconds
+   */
+  async waitForUploadComplete(maxSeconds) {
+    const start = Date.now();
+    const maxMs = Math.max(5, maxSeconds) * 1000;
+    await this.delay(400);
+
+    const ready = await this.waitFor(() => {
+      const shadow = this.getWujieShadow();
+      return this.isVideoUploadReadyInShadow(shadow);
+    }, { timeout: maxMs, interval: 400, label: `视频上传完成(${maxSeconds}s)` });
+
+    const elapsed = ((Date.now() - start) / 1000).toFixed(1);
+    if (ready) {
+      console.log(`[视频号发布助手] 上传完成检测通过: ${elapsed}秒`);
+      return true;
+    }
+    console.log(`[视频号发布助手] 上传检测超时(${elapsed}秒)，后续点击发表前仍有按钮就绪门禁兜底`);
+    return false;
+  }
+
+  findUploadInputSync() {
     const selectors = [
       'input[type="file"]',
       'input[accept*="video"]',
       'input[accept*=".mp4"]',
       'input[accept*="*"]'
     ];
-    
+
+    const shadow = this.getWujieShadow();
+    if (shadow) {
+      for (const selector of selectors) {
+        const inp = shadow.querySelector(selector);
+        if (inp && inp.type === 'file') return inp;
+      }
+    }
+
     for (const selector of selectors) {
       const inputs = document.querySelectorAll(selector);
       for (const input of inputs) {
-        if (input.type === 'file') {
-          return input;
-        }
+        if (input.type === 'file') return input;
       }
     }
-    
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
+
+    for (const host of document.querySelectorAll('*')) {
       if (host.shadowRoot) {
-        for (const selector of selectors) {
-          const inputs = host.shadowRoot.querySelectorAll(selector);
-          for (const input of inputs) {
-            if (input.type === 'file') {
-              return input;
-            }
-          }
-        }
-        
-        const allInputs = host.shadowRoot.querySelectorAll('input');
-        for (const input of allInputs) {
-          if (input.type === 'file') {
-            return input;
-          }
-        }
+        const inp = host.shadowRoot.querySelector('input[type="file"]');
+        if (inp) return inp;
       }
     }
-    
     return null;
+  }
+
+  async findUploadInputInDocument() {
+    return this.findUploadInputSync();
   }
 
   async simulateDragUpload(videoPath, videoName) {
@@ -489,27 +590,24 @@ class WeixinPublisher {
     const videoPath = message.videoPath;
     const videoIndex = message.videoIndex;
     const totalVideos = message.totalVideos;
-    
-    console.log('[视频号发布助手] 等待页面完全加载...');
-    await this.delay(3000);
-    console.log('[视频号发布助手] 开始上传视频');
-    
+
+    console.log('[视频号发布助手] 开始上传视频:', video.name);
+
     const videoInfo = this.parseVideoName(video.name);
-    
+
     const file = await this.getVideoFile(videoPath, video.name);
     if (!file) {
       throw new Error('无法获取视频文件');
     }
-    
+
     const dataTransfer = new DataTransfer();
     dataTransfer.items.add(file);
     uploadInput.files = dataTransfer.files;
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
     this.reportStage('uploading', videoIndex, file.size);
 
-    // 按视频大小自适应等待上传完成（原固定 12 秒对大视频不适用）
+    // 按视频大小自适应等待上传完成（快网即刻通过，弱网耐心等待）
     await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size, 12));
-    await this.delay(3000);
     if (this.aborted) return;
 
     // #18: 与 publishSingleVideo 共用填表发布流程
@@ -602,6 +700,7 @@ class WeixinPublisher {
               const placeholder = (element.placeholder || element.getAttribute('data-placeholder') || '').trim();
               
               if (placeholder.includes('概括视频主要内容') || 
+                  placeholder.includes('填写短标题') ||
                   placeholder.includes('字数建议') ||
                   placeholder.includes('6-16个字符')) {
                 console.log('[视频号发布助手] 跳过短标题输入框(placeholder):', placeholder);
@@ -623,198 +722,294 @@ class WeixinPublisher {
       if (largestElement && largestWidth > 100) {
         console.log('[视频号发布助手] 找到描述输入框，宽度:', largestWidth);
         largestElement.focus();
-        await this.delay(100);
+        await this.delay(80);
         
         if (largestElement.contentEditable === 'true') {
           largestElement.innerHTML = '';
           document.execCommand('insertText', false, description);
+          if (!largestElement.textContent?.trim() && description) {
+            largestElement.textContent = description;
+          }
         } else {
           largestElement.value = description;
         }
         
         largestElement.dispatchEvent(new Event('input', { bubbles: true }));
         largestElement.dispatchEvent(new Event('change', { bubbles: true }));
-        
-        console.log('[视频号发布助手] 描述填写完成');
-        return true;
+
+        const actual = (largestElement.contentEditable === 'true' ? largestElement.textContent : largestElement.value) || '';
+        if (!description || actual.trim().length > 0) {
+          console.log('[视频号发布助手] 描述填写完成');
+          return true;
+        }
       }
       
-      console.log('[视频号发布助手] 未找到合适的描述输入框，等待1秒后重试...');
-      await this.delay(1000);
+      console.log('[视频号发布助手] 未找到合适的描述输入框，等待300ms后重试...');
+      await this.delay(300);
     }
     
     console.log('[视频号发布助手] 10次尝试后仍未找到描述输入框');
     return false;
   }
 
+  /**
+   * 【重要】设置位置为"不显示位置"
+   *
+   * 避坑说明：
+   * - 必须点击 .post-position-wrap 内的 .position-display-wrap 打开下拉
+   *   （不能按 text === "位置" 模糊匹配，否则会点中静态表单标签 <div class="label">位置</div>）
+   * - 下拉展开后点击可见的 .option-item（"不显示位置"），并验证显示文本已更新
+   */
   async setLocationNone() {
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const allDivs = host.shadowRoot.querySelectorAll('div');
-        
-        for (const div of allDivs) {
-          const className = (div.className || '').toLowerCase();
-          const text = (div.textContent || '').trim();
-          
-          if ((className.includes('location') || text === '位置') && text.length < 20) {
-            div.click();
-            await this.randomDelay();
-            
-            const dropdownItems = host.shadowRoot.querySelectorAll('div, li, span');
-            for (const item of dropdownItems) {
-              const itemText = (item.textContent || '').trim();
-              if (itemText === '不显示位置' || itemText === '不显示') {
-                item.click();
-                await this.randomDelay();
-                return true;
-              }
-            }
-          }
-        }
-      }
+    const shadow = this.getWujieShadow();
+    if (!shadow) {
+      console.log('[视频号发布助手] setLocationNone: 未找到 wujie-app shadow root');
+      return false;
     }
-    
-    return false;
+
+    const isAlreadyNone = () => {
+      const display = shadow.querySelector('.post-position-wrap .position-display-wrap');
+      const text = (display?.textContent || '').trim();
+      return text === '不显示位置' || text === '不显示';
+    };
+
+    if (isAlreadyNone()) {
+      console.log('[视频号发布助手] 当前位置已是"不显示位置"，直接跳过');
+      return true;
+    }
+
+    return this.withRetry(async () => {
+      const posWrap = shadow.querySelector('.post-position-wrap');
+      const displayWrap = posWrap?.querySelector('.position-display-wrap') ||
+                          shadow.querySelector('.position-display-wrap');
+      if (!displayWrap) {
+        console.log('[视频号发布助手] 未找到位置选择器 .position-display-wrap');
+        return false;
+      }
+
+      const filterWrap = posWrap?.querySelector('.location-filter-wrap') ||
+                         shadow.querySelector('.location-filter-wrap');
+
+      if (!filterWrap || !this.isElementVisible(filterWrap)) {
+        displayWrap.scrollIntoView({ behavior: 'instant', block: 'center' });
+        displayWrap.click();
+      }
+
+      const openedFilter = await this.waitFor(() => {
+        const fw = shadow.querySelector('.location-filter-wrap');
+        return fw && this.isElementVisible(fw) ? fw : null;
+      }, { timeout: 4000, interval: 80, label: '位置下拉框展开' });
+
+      if (!openedFilter) return false;
+
+      const noneOption = await this.waitFor(() => {
+        const options = openedFilter.querySelectorAll('.option-item, .location-item');
+        for (const item of options) {
+          if (!this.isElementVisible(item)) continue;
+          const nameEl = item.querySelector('.name');
+          const text = (nameEl ? nameEl.textContent : item.textContent || '').trim();
+          if (text === '不显示位置' || text === '不显示') return item;
+        }
+        return null;
+      }, { timeout: 3000, interval: 80, label: '"不显示位置"选项' });
+
+      if (!noneOption) return false;
+      noneOption.click();
+
+      const verified = await this.waitFor(() => {
+        const fw = shadow.querySelector('.location-filter-wrap');
+        const closed = !fw || !this.isElementVisible(fw);
+        return isAlreadyNone() && closed;
+      }, { timeout: 3000, interval: 80, label: '位置切换验证' });
+
+      if (verified) {
+        console.log('[视频号发布助手] 位置已设置为"不显示位置"（已验证）');
+        return true;
+      }
+      return false;
+    }, { attempts: 2, retryDelay: 250, label: '设置不显示位置' });
+  }
+
+  /**
+   * 获取活动列表项的轻量签名，用于判断搜索请求是否已刷新列表
+   */
+  getActivityListSignature(filterWrap) {
+    if (!filterWrap) return '';
+    const items = filterWrap.querySelectorAll('.activity-item, .option-item');
+    return Array.from(items).slice(0, 6).map(el => (el.textContent || '').trim()).join('|');
+  }
+
+  /**
+   * 按优先级在可见活动列表中匹配目标项
+   * 优先级：1) 微信小游戏 + 精确名/名+推广；2) 微信小游戏 + 包含；3) 任意包含（排除不参与活动）
+   */
+  findBestActivityOption(listArea, activityName) {
+    const itemSelectors = this.overrides.activityItemSelectors || ['.option-item', '.activity-item'];
+    const candidates = [];
+    const seen = new Set();
+
+    for (const sel of itemSelectors) {
+      for (const item of listArea.querySelectorAll(sel)) {
+        if (seen.has(item) || !this.isElementVisible(item)) continue;
+        const text = (item.textContent || '').trim();
+        if (!text || text === '不参与活动' || text === '不参加活动') continue;
+        if (!text.includes(activityName)) continue;
+        seen.add(item);
+
+        const creatorText = (item.querySelector('.creator-name')?.textContent || '').trim();
+        const nameText = (item.querySelector('.name')?.textContent || text).trim();
+        const isMiniGame = creatorText.includes('微信小游戏') || text.includes('微信小游戏');
+        const isExactName = nameText === activityName || nameText === `${activityName}推广`;
+
+        let score = 1;
+        if (isMiniGame && isExactName) score = 4;
+        else if (isMiniGame) score = 3;
+        else if (isExactName) score = 2;
+        candidates.push({ el: item, text, score });
+      }
+      if (candidates.length > 0) break;
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0];
   }
 
   /**
    * 【重要】选择活动
+   *
+   * 避坑说明（v2.11.1 实测根因修复）：
+   * 1. 视频号 mp-search 监听 @input 直接调用 post_search_event，无防抖且无请求竞态保护；
+   *    切勿先清空派发 input 或逐字循环派发 input！单字查询耗时远长于完整词，旧响应晚到会覆盖正确结果。
+   *    必须一次性写入完整关键词并仅派发 1 次 input 事件。
+   * 2. 活动搜索框实际宽度约 508px，禁止使用 width < 500 兜底，否则会误选 334px 的短标题输入框。
+   * 3. 结果验证必须严格包含目标 activityName，禁止用 includes('小游戏') 或无条件返回 true 放行错选。
    */
   async joinActivity(activityName) {
     console.log('[视频号发布助手] 开始选择活动:', activityName);
-
-    const wujieApp = document.querySelector('wujie-app');
-    if (!wujieApp?.shadowRoot) {
+    const shadow = this.getWujieShadow();
+    if (!shadow) {
       console.log('[视频号发布助手] 未找到 wujie-app shadow root');
       return false;
     }
-    const shadow = wujieApp.shadowRoot;
 
-    // 步骤1: 点击 activity-display 打开下拉
-    const activityWrap = shadow.querySelector('.activity-display-wrap') ||
-                         shadow.querySelector('.activity-display');
-    if (!activityWrap) {
-      console.log('[视频号发布助手] 未找到 activity-display');
-      return false;
-    }
-    console.log('[视频号发布助手] 点击活动区域打开下拉...');
-    activityWrap.click();
-    await this.delay(2000);
+    const isTargetSelected = () => {
+      const display = shadow.querySelector('.activity-display-wrap') || shadow.querySelector('.activity-display');
+      const displayText = (display?.textContent || '').trim();
+      return displayText.includes(activityName) &&
+             !displayText.includes('不参与') &&
+             !displayText.includes('不参加');
+    };
 
-    // 步骤2: 查找搜索框
-    let searchInput = null;
-    const filterWrap = shadow.querySelector('.activity-filter-wrap');
-    if (filterWrap) {
-      const inp = filterWrap.querySelector('input');
-      if (inp) {
-        const r = inp.getBoundingClientRect();
-        if (r.width > 0) searchInput = inp;
-      }
-    }
-    if (!searchInput) {
-      // 找所有可见 input
-      for (const inp of shadow.querySelectorAll('input')) {
-        const r = inp.getBoundingClientRect();
-        if (r.width > 30 && r.height > 5 && r.width < 500) {
-          searchInput = inp;
-          break;
-        }
-      }
+    if (isTargetSelected()) {
+      console.log('[视频号发布助手] 目标活动已选中，直接跳过:', activityName);
+      await this.clearShortTitleInput();
+      return true;
     }
 
-    // 步骤3: 输入活动名称
-    if (searchInput) {
-      console.log('[视频号发布助手] 找到搜索框，输入:', activityName);
-      searchInput.focus();
-      await this.delay(300);
-      // 清空
-      searchInput.value = '';
-      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
-      await this.delay(200);
-      // 逐字输入
-      for (const char of activityName) {
-        searchInput.value += char;
-        searchInput.dispatchEvent(new InputEvent('input', { bubbles: true, data: char, inputType: 'insertText' }));
-        await this.delay(120);
-      }
-      searchInput.dispatchEvent(new Event('change', { bubbles: true }));
-      console.log('[视频号发布助手] 输入完成，等待搜索结果...');
-      await this.delay(3000);
-    } else {
-      console.log('[视频号发布助手] 未找到搜索框');
-      return false;
-    }
-
-    // 步骤4: 在下拉列表中查找并点击匹配项
-    // 搜索区域：activity-filter-wrap 或整个 shadow
-    const listArea = shadow.querySelector('.activity-filter-wrap') || shadow;
-    let clicked = false;
-
-    // 策略1/2: 按配置的活动选项选择器查找（平台改版时可通过 storage 覆盖）
-    const itemSelectors = this.overrides.activityItemSelectors || ['.activity-item', '.option-item'];
-    for (const sel of itemSelectors) {
-      const items = listArea.querySelectorAll(sel);
-      for (const item of items) {
-        const r = item.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) continue; // 跳过隐藏项
-        const text = (item.textContent || '').trim();
-        if (text.includes(activityName)) {
-          console.log(`[视频号发布助手] 找到匹配选项 (${sel}):`, text.substring(0, 40));
-          item.click();
-          clicked = true;
-          break;
-        }
-      }
-      if (clicked) break;
-    }
-
-    // 策略3: 模糊匹配所有可见的小元素
-    if (!clicked) {
-      console.log('[视频号发布助手] 精确匹配失败，模糊搜索...');
-      const allEls = listArea.querySelectorAll('div, li, span, a');
-      for (const el of allEls) {
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0 || r.height > 80) continue;
-        const text = (el.textContent || '').trim();
-        if (text.includes(activityName) && text.length < 60 && el.children.length <= 2) {
-          console.log('[视频号发布助手] 模糊匹配到:', text.substring(0, 40), 'tag:', el.tagName);
-          el.click();
-          clicked = true;
-          break;
-        }
-      }
-    }
-
-    if (!clicked) {
-      console.log('[视频号发布助手] 未找到匹配的活动选项');
-      return false;
-    }
-
-    await this.delay(2000);
-
-    // 步骤5: 验证选择结果
-    const display = shadow.querySelector('.activity-display') ||
-                    shadow.querySelector('.activity-display-wrap');
-    if (display) {
-      const displayText = (display.textContent || '').trim();
-      console.log('[视频号发布助手] 验证: 活动显示文本 =', displayText);
-      if (displayText.includes(activityName) || displayText.includes('小游戏')) {
-        console.log('[视频号发布助手] 活动选择验证通过');
-        await this.clearShortTitleInput();
-        return true;
-      } else if (displayText.includes('不参与') || displayText.includes('不参加')) {
-        console.log('[视频号发布助手] 验证失败: 仍显示不参与活动');
+    return this.withRetry(async (attempt) => {
+      const activityWrap = shadow.querySelector('.activity-display-wrap') ||
+                           shadow.querySelector('.activity-display');
+      if (!activityWrap) {
+        console.log('[视频号发布助手] 未找到 activity-display');
         return false;
-      } else {
-        console.log('[视频号发布助手] 验证: 选择了其他活动:', displayText);
+      }
+
+      let filterWrap = shadow.querySelector('.activity-filter-wrap');
+      if (!filterWrap || !this.isElementVisible(filterWrap)) {
+        activityWrap.scrollIntoView({ behavior: 'instant', block: 'center' });
+        activityWrap.click();
+      }
+
+      const searchInput = await this.waitFor(() => {
+        const fw = shadow.querySelector('.activity-filter-wrap');
+        if (!fw || !this.isElementVisible(fw)) return null;
+        const inp = fw.querySelector('input[placeholder*="搜索活动"]') || fw.querySelector('input[type="text"]') || fw.querySelector('input');
+        return inp && this.isElementVisible(inp) ? inp : null;
+      }, { timeout: 5000, interval: 80, label: '活动搜索框' });
+
+      if (!searchInput) {
+        console.log('[视频号发布助手] 未找到可见的活动搜索框');
+        return false;
+      }
+
+      filterWrap = shadow.querySelector('.activity-filter-wrap');
+
+      const alreadyMatched = attempt === 1 && searchInput.value === activityName
+        ? this.findBestActivityOption(filterWrap, activityName)
+        : null;
+
+      let matched = alreadyMatched;
+      if (!matched) {
+        const beforeSig = this.getActivityListSignature(filterWrap);
+        const searchStart = Date.now();
+        console.log('[视频号发布助手] 一次性输入完整活动关键词:', activityName);
+        searchInput.focus();
+        // 关键：直接赋完整值并仅触发 1 次 input，杜绝清空/逐字引发的多请求竞态覆盖
+        searchInput.value = activityName;
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+        let sawLoading = false;
+        let listSettledAt = 0;
+
+        matched = await this.waitFor(() => {
+          const fw = shadow.querySelector('.activity-filter-wrap');
+          if (!fw || !this.isElementVisible(fw)) return null;
+          const loadingEl = fw.querySelector('.search-loading');
+          const isLoading = !!(loadingEl && this.isElementVisible(loadingEl));
+          if (isLoading) {
+            sawLoading = true;
+            listSettledAt = 0;
+            return null;
+          }
+
+          const elapsed = Date.now() - searchStart;
+          const curSig = this.getActivityListSignature(fw);
+          const listChanged = curSig !== beforeSig;
+
+          if (sawLoading || listChanged || elapsed >= 400) {
+            const best = this.findBestActivityOption(fw, activityName);
+            if (best) return best;
+
+            if (sawLoading || (listChanged && elapsed >= 1200)) {
+              if (!listSettledAt) listSettledAt = Date.now();
+              if (Date.now() - listSettledAt >= 600) {
+                return { notFound: true };
+              }
+            }
+          }
+          return null;
+        }, { timeout: 12000, interval: 120, label: `活动搜索结果(${activityName})` });
+
+        if (!matched || matched.notFound) {
+          console.log('[视频号发布助手] 未搜索到匹配活动:', activityName);
+          if (this.isElementVisible(filterWrap)) activityWrap.click();
+          return false;
+        }
+      }
+
+      console.log('[视频号发布助手] 点击匹配活动:', matched.text.substring(0, 50), `(score=${matched.score})`);
+      matched.el.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+      matched.el.click();
+
+      const verified = await this.waitFor(() => {
+        const fw = shadow.querySelector('.activity-filter-wrap');
+        const closed = !fw || !this.isElementVisible(fw);
+        return isTargetSelected() && closed;
+      }, { timeout: 4000, interval: 100, label: `活动选择验证(${activityName})` });
+
+      if (verified) {
+        const finalText = (shadow.querySelector('.activity-display-wrap')?.textContent || '').trim();
+        console.log('[视频号发布助手] 活动选择验证通过:', finalText);
         await this.clearShortTitleInput();
         return true;
       }
-    }
 
-    console.log('[视频号发布助手] 无法验证，跳过');
-    return false;
+      const currentText = (shadow.querySelector('.activity-display-wrap')?.textContent || '').trim();
+      console.log('[视频号发布助手] 活动选择验证失败，当前显示:', currentText);
+      if (filterWrap && this.isElementVisible(filterWrap)) activityWrap.click();
+      return false;
+    }, { attempts: 2, retryDelay: 400, label: `选择活动(${activityName})` });
   }
 
   async verifySelectedActivity(expectedActivityText) {
@@ -863,6 +1058,7 @@ class WeixinPublisher {
           const placeholder = (input.placeholder || '').trim();
           
           if (placeholder.includes('概括视频主要内容') || 
+              placeholder.includes('填写短标题') ||
               placeholder.includes('字数建议') ||
               placeholder.includes('短标题') ||
               placeholder.includes('6-16个字符')) {
@@ -894,360 +1090,384 @@ class WeixinPublisher {
   }
 
   /**
+   * 同步期望定时时间戳与格式化时间到 background（作为 Fetch 拦截改写 effectiveTime 的安全兜底）
+   */
+  syncExpectedTimestamp(timestamp, scheduledTime = null) {
+    try {
+      chrome.runtime.sendMessage({
+        action: 'setExpectedTimestamp',
+        timestamp: timestamp || null,
+        scheduledTime: scheduledTime || null
+      });
+    } catch (_) {}
+  }
+
+  /**
    * 【重要】设置定时发布
-   * 
-   * 此函数用于设置视频的定时发布时间
-   * 
-   * 关键逻辑：
-   * 1. 从 background 获取计算好的定时时间
-   * 2. 发送时间戳到 background（用于拦截请求修改 effectiveTime）
-   * 3. 点击定时发布按钮
-   * 4. 选择定时发布选项
-   * 5. 打开时间选择器
-   * 6. 调用 selectDateTime 选择具体的日期和时间
-   * 
-   * 【警告】不要随意修改此函数，可能导致定时发布失败！
+   *
+   * 安全兜底机制：
+   * 1. 若因视频上传耗时较长导致定时时间临近/过期，自动顺延至当前时间 +5 分钟后，防止落入禁用时段
+   * 2. UI 选完日期与时间后严格校验外层输入框文本等于目标时间且无 .pub-time-err-tip 报错
+   * 3. 同步写入 expectedTimestamp 到 background，在 post_create 请求阶段提供第二道 effectiveTime 兜底
    */
   async setScheduledPublish(videoIndex, totalVideos, firstVideoScheduled = false) {
-    const scheduledTime = await this.getScheduledTime(videoIndex, firstVideoScheduled);
-    console.log('[视频号发布助手] 计划发布时间:', scheduledTime);
+    const rawScheduledTime = await this.getScheduledTime(videoIndex, firstVideoScheduled);
+    console.log('[视频号发布助手] 原始计划发布时间:', rawScheduledTime);
 
-    // 保存原始定时时间用于 fallback 计算
-    if (videoIndex === 0 && scheduledTime) {
-      this._originalScheduledTime = scheduledTime;
+    if (videoIndex === 0 && rawScheduledTime) {
+      this._originalScheduledTime = rawScheduledTime;
     }
 
-    const timeMatch = scheduledTime.match(/(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
-    if (!timeMatch) {
+    const safe = VPEPure.ensureFutureScheduleTime(rawScheduledTime, 5);
+    if (!safe) {
+      console.error('[视频号发布助手] 定时时间格式无效:', rawScheduledTime);
       return false;
     }
-    
-    const year = timeMatch[1];
-    const month = timeMatch[2];
-    const day = timeMatch[3];
-    const hour = timeMatch[4];
-    const minute = timeMatch[5];
-    
-    console.log('[视频号发布助手] 解析时间 - 年:', year, '月:', month, '日:', day, '时:', hour, '分:', minute);
-    
-    const timestamp = new Date(year, parseInt(month) - 1, day, hour, minute).getTime();
-    
-    chrome.runtime.sendMessage({
-      action: 'setExpectedTimestamp',
-      timestamp: timestamp
-    });
-    
-    console.log('[视频号发布助手] 已发送定时时间戳到background:', timestamp);
-    
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const allDivs = host.shadowRoot.querySelectorAll('div');
-        const allSpans = host.shadowRoot.querySelectorAll('span');
-        const allLabels = host.shadowRoot.querySelectorAll('label');
-        
-        const allElements = [...allDivs, ...allSpans, ...allLabels];
-        
-        for (const el of allElements) {
-          const text = (el.textContent || '').trim();
-          
-          if ((text.includes('定时发表') || text.includes('定时发布')) && text.length < 30) {
-            console.log('[视频号发布助手] 找到定时发布按钮，点击...');
-            el.click();
-            await this.delay(800);
-            
-            const radios = host.shadowRoot.querySelectorAll('input[type="radio"]');
-            for (const radio of radios) {
-              const radioParent = radio.closest('label') || radio.closest('div') || radio.parentElement;
-              const radioText = (radioParent?.textContent || '').trim();
-              
-              if (radioText.includes('定时') && !radioText.includes('不定时')) {
-                console.log('[视频号发布助手] 选择定时发布选项');
-                radio.click();
-                await this.delay(800);
-                break;
-              }
-            }
-            
-            const timeInputs = host.shadowRoot.querySelectorAll('input[type="text"]');
-            
-            for (const input of timeInputs) {
-              const placeholder = input.placeholder || '';
-              
-              if (placeholder.includes('时间') || placeholder.includes('日期') || placeholder.includes('选择')) {
-                console.log('[视频号发布助手] 找到时间输入框，点击...');
-                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                await this.delay(300);
-                
-                input.focus();
-                input.click();
-                await this.delay(800);
-                
-                await this.selectDateTime(host, year, month, day, hour, minute);
-                
-                return true;
-              }
-            }
-            
-            break;
-          }
-        }
+    if (safe.adjusted) {
+      console.log('[视频号发布助手] 定时时间已过或不足5分钟，已自动顺延为:', safe.scheduledTime);
+    }
+
+    const parsed = VPEPure.parseDateTimeStr(safe.scheduledTime);
+    if (!parsed) return false;
+
+    this.syncExpectedTimestamp(parsed.timestamp, parsed.formatted);
+    console.log('[视频号发布助手] 已同步期望定时时间戳到 background:', parsed.formatted, parsed.timestamp);
+
+    const shadow = this.getWujieShadow();
+    if (!shadow) {
+      console.log('[视频号发布助手] setScheduledPublish: 未找到 wujie-app shadow root');
+      return false;
+    }
+
+    return this.withRetry(async () => {
+      const postTimeWrap = shadow.querySelector('.post-time-wrap');
+      if (!postTimeWrap) {
+        console.log('[视频号发布助手] 未找到 .post-time-wrap 定时发表容器');
+        return false;
+      }
+
+      const radios = Array.from(postTimeWrap.querySelectorAll('input[type="radio"]'));
+      const schedRadio = radios.find(r => {
+        const t = (r.closest('label')?.textContent || '').trim();
+        return t === '定时' || (t.includes('定时') && !t.includes('不定时'));
+      });
+      if (!schedRadio) {
+        console.log('[视频号发布助手] 未找到"定时"单选按钮');
+        return false;
+      }
+
+      if (!schedRadio.checked) {
+        const label = schedRadio.closest('label') || schedRadio;
+        label.scrollIntoView({ behavior: 'instant', block: 'center' });
+        label.click();
+      }
+
+      const datePickerDl = await this.waitFor(() => {
+        const dl = postTimeWrap.querySelector('dl.weui-desktop-picker__date-time');
+        return dl && this.isElementVisible(dl) ? dl : null;
+      }, { timeout: 5000, interval: 80, label: '定时发表日期选择器' });
+
+      if (!datePickerDl) return false;
+
+      return this.selectDateTime(
+        shadow,
+        parsed.year,
+        parsed.month,
+        parsed.day,
+        parsed.hour,
+        parsed.minute
+      );
+    }, { attempts: 2, retryDelay: 350, label: `定时发布(${parsed.formatted})` });
+  }
+
+  /**
+   * 【重要】选择日期与时间（针对微信 WeUI mp-date-picker + mp-time-picker 精准适配）
+   *
+   * 避坑说明（v2.11.1 浏览器实测修复）：
+   * 1. 日历表头年月为两个独立 <span>（如 "2027年" "01月"），必须按 (year*12+month) 翻页以支持跨年
+   * 2. 跨月灰字/禁用类（weui-desktop-picker__faded / __disabled）挂在 <a> 上而非 <td> 上；
+   *    且日期文本无前导零（"1"~"9"），必须用整数比对并点击 <a>
+   * 3. 时/分分别位于 ol.weui-desktop-picker__time__hour 与 ol.weui-desktop-picker__time__minute，
+   *    必须分列选择，避免 hour===minute 或 minute<=23 时在小时列误选
+   * 4. mp-date-picker 仅在 mp-time-picker 触发 picker-hide（关闭内层时间面板）时才调用 handleTimeSelect
+   *    提交时间到 postStore.effectiveTime，因此必须先关内层时间面板再关外层日期面板
+   */
+  async selectDateTime(shadowOrHost, year, month, day, hour, minute) {
+    const shadow = shadowOrHost?.shadowRoot || shadowOrHost || this.getWujieShadow();
+    if (!shadow) return false;
+
+    const targetYear = parseInt(year, 10);
+    const targetMonth = parseInt(month, 10);
+    const targetDay = parseInt(day, 10);
+    let targetHour = String(hour).padStart(2, '0');
+    let targetMinute = String(minute).padStart(2, '0');
+
+    const pad2 = n => String(n).padStart(2, '0');
+    let expectedStr = `${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)} ${targetHour}:${targetMinute}`;
+    console.log('[视频号发布助手] 开始选择日期时间:', expectedStr);
+
+    const postTimeWrap = shadow.querySelector('.post-time-wrap');
+    const dateDl = postTimeWrap?.querySelector('dl.weui-desktop-picker__date-time') ||
+                   shadow.querySelector('dl.weui-desktop-picker__date-time');
+    if (!dateDl) {
+      console.log('[视频号发布助手] 未找到日期时间选择器 dl');
+      return false;
+    }
+
+    const dateInput = dateDl.querySelector(':scope > dt input');
+    const dateIcon = dateDl.querySelector(':scope > dt .weui-desktop-picker__icon-wrap');
+    const dateDd = dateDl.querySelector(':scope > dd.weui-desktop-picker__dd');
+    if (!dateInput || !dateDd) return false;
+
+    const errTipInit = postTimeWrap?.querySelector('.pub-time-err-tip');
+    if (dateInput.value === expectedStr && (!errTipInit || !this.isElementVisible(errTipInit))) {
+      console.log('[视频号发布助手] 当前定时值已精确匹配:', expectedStr);
+      return true;
+    }
+
+    // 1. 打开外层日期面板（避免先 focus 打开再 click 图标导致 toggle 关闭）
+    if (!this.isElementVisible(dateDd)) {
+      dateInput.scrollIntoView({ behavior: 'instant', block: 'center' });
+      dateInput.focus();
+      dateInput.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      const openedByFocus = await this.waitFor(() => this.isElementVisible(dateDd), { timeout: 600, interval: 60 });
+      if (!openedByFocus && dateIcon) {
+        dateIcon.click();
       }
     }
-    
+
+    const datePanelReady = await this.waitFor(() => this.isElementVisible(dateDd), {
+      timeout: 4000,
+      interval: 80,
+      label: '日历面板展开'
+    });
+    if (!datePanelReady) return false;
+
+    // 2. 按 (year, month) 精确翻页（支持跨月、跨年、往回翻月）
+    for (let step = 0; step < 24; step++) {
+      const curYM = this.getCurrentYearMonth(dateDd);
+      if (!curYM) {
+        console.log('[视频号发布助手] 无法解析日历当前年月');
+        return false;
+      }
+      const diff = VPEPure.compareYearMonth(curYM.year, curYM.month, targetYear, targetMonth);
+      if (diff === 0) break;
+
+      const navBtn = diff > 0 ? this.findNextMonthButton(dateDd) : this.findPrevMonthButton(dateDd);
+      if (!navBtn || !this.isElementVisible(navBtn) || this.isButtonDisabled(navBtn)) {
+        console.error(`[视频号发布助手] 无法切换到目标月份 ${targetYear}-${pad2(targetMonth)}（可能超出平台允许范围）`);
+        return false;
+      }
+
+      const prevKey = `${curYM.year}-${curYM.month}`;
+      navBtn.click();
+      const changed = await this.waitFor(() => {
+        const next = this.getCurrentYearMonth(dateDd);
+        return next && `${next.year}-${next.month}` !== prevKey;
+      }, { timeout: 2000, interval: 50, label: '日历翻月' });
+      if (!changed) break;
+    }
+
+    const finalYM = this.getCurrentYearMonth(dateDd);
+    if (!finalYM || finalYM.year !== targetYear || finalYM.month !== targetMonth) {
+      console.error('[视频号发布助手] 翻页后年月不匹配，当前:', finalYM, '目标:', targetYear, targetMonth);
+      return false;
+    }
+
+    // 3. 选择日期（严格跳过 weui-desktop-picker__faded 和 weui-desktop-picker__disabled，点击 <a>）
+    const dayLinks = Array.from(dateDd.querySelectorAll('.weui-desktop-picker__table td a'));
+    const targetDayLink = dayLinks.find(a => {
+      const cls = a.className || '';
+      if (cls.includes('weui-desktop-picker__faded') || cls.includes('weui-desktop-picker__disabled')) return false;
+      return parseInt((a.textContent || '').trim(), 10) === targetDay;
+    });
+
+    if (!targetDayLink) {
+      console.error(`[视频号发布助手] 未找到可选日期: ${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)}（可能已过期或超出最大天数）`);
+      return false;
+    }
+
+    targetDayLink.click();
+    await this.waitFor(() => (targetDayLink.className || '').includes('weui-desktop-picker__selected'), {
+      timeout: 2000,
+      interval: 50,
+      label: `日期选中(${targetDay}日)`
+    });
+
+    // 4. 打开内层时间选择器（mp-time-picker）
+    const timeDl = dateDd.querySelector('dl.weui-desktop-picker__time');
+    const timeInput = timeDl?.querySelector(':scope > dt input');
+    const timeIcon = timeDl?.querySelector(':scope > dt .weui-desktop-icon__time');
+    const timeDd = timeDl?.querySelector(':scope > dd.weui-desktop-picker__dd__time');
+    if (!timeDl || !timeDd) {
+      console.log('[视频号发布助手] 未找到内层时间选择器');
+      return false;
+    }
+
+    if (!this.isElementVisible(timeDd)) {
+      if (timeIcon) timeIcon.click();
+      const openedByIcon = await this.waitFor(() => this.isElementVisible(timeDd), { timeout: 600, interval: 60 });
+      if (!openedByIcon && timeInput) {
+        timeInput.focus();
+        timeInput.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      }
+    }
+
+    const timePanelReady = await this.waitFor(() => this.isElementVisible(timeDd), {
+      timeout: 4000,
+      interval: 80,
+      label: '时分面板展开'
+    });
+    if (!timePanelReady) return false;
+
+    // 5. 分列精准选择小时与分钟
+    const hourOl = timeDd.querySelector('ol.weui-desktop-picker__time__hour');
+    const minOl = timeDd.querySelector('ol.weui-desktop-picker__time__minute');
+    if (!hourOl || !minOl) {
+      console.log('[视频号发布助手] 未找到时/分独立列');
+      return false;
+    }
+
+    const findValidLi = (ol, val) => Array.from(ol.querySelectorAll('li')).find(li => {
+      if ((li.className || '').includes('weui-desktop-picker__disabled')) return false;
+      return (li.textContent || '').trim() === val;
+    });
+
+    let hourLi = findValidLi(hourOl, targetHour);
+    if (!hourLi) {
+      hourLi = Array.from(hourOl.querySelectorAll('li')).find(
+        li => !(li.className || '').includes('weui-desktop-picker__disabled')
+      );
+      if (!hourLi) {
+        console.error('[视频号发布助手] 当前日期无任何可选小时');
+        return false;
+      }
+      targetHour = (hourLi.textContent || '').trim();
+      console.log('[视频号发布助手] 目标小时不可选，已安全顺延至首个可选小时:', targetHour);
+    }
+
+    hourLi.scrollIntoView({ behavior: 'instant', block: 'center' });
+    hourLi.click();
+    await this.waitFor(() => (hourLi.className || '').includes('weui-desktop-picker__selected'), {
+      timeout: 1500,
+      interval: 40,
+      label: `小时选中(${targetHour})`
+    });
+    await this.delay(60);
+
+    let minLi = findValidLi(minOl, targetMinute);
+    if (!minLi) {
+      minLi = Array.from(minOl.querySelectorAll('li')).find(
+        li => !(li.className || '').includes('weui-desktop-picker__disabled')
+      );
+      if (!minLi) {
+        console.error('[视频号发布助手] 当前小时无任何可选分钟');
+        return false;
+      }
+      targetMinute = (minLi.textContent || '').trim();
+      console.log('[视频号发布助手] 目标分钟不可选，已安全顺延至首个可选分钟:', targetMinute);
+    }
+
+    minLi.scrollIntoView({ behavior: 'instant', block: 'center' });
+    minLi.click();
+    await this.waitFor(() => (minLi.className || '').includes('weui-desktop-picker__selected'), {
+      timeout: 1500,
+      interval: 40,
+      label: `分钟选中(${targetMinute})`
+    });
+
+    expectedStr = `${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)} ${targetHour}:${targetMinute}`;
+    const updatedParsed = VPEPure.parseDateTimeStr(expectedStr);
+    if (updatedParsed) this.syncExpectedTimestamp(updatedParsed.timestamp, updatedParsed.formatted);
+
+    // 6. 关键：关闭内层时间面板触发 picker-hide → handleTimeSelect 提交时间到 postStore
+    if (this.isElementVisible(timeDd)) {
+      if (timeIcon) timeIcon.click();
+      const timeClosed = await this.waitFor(() => !this.isElementVisible(timeDd), { timeout: 1000, interval: 50 });
+      if (!timeClosed && timeInput) {
+        timeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', keyCode: 9, which: 9, bubbles: true }));
+        await this.waitFor(() => !this.isElementVisible(timeDd), { timeout: 1000, interval: 50 });
+      }
+    }
+
+    // 7. 关闭外层日期面板
+    if (this.isElementVisible(dateDd)) {
+      if (dateIcon) dateIcon.click();
+      await this.waitFor(() => !this.isElementVisible(dateDd), { timeout: 1500, interval: 50 });
+    }
+
+    // 8. 严格终态验证：外层输入框文本必须精确等于目标时间，且无报错提示
+    const verified = await this.waitFor(() => {
+      const val = (dateInput.value || '').trim();
+      const errEl = postTimeWrap?.querySelector('.pub-time-err-tip');
+      const hasErr = !!(errEl && this.isElementVisible(errEl) && errEl.textContent?.trim());
+      return val === expectedStr && !hasErr;
+    }, { timeout: 2500, interval: 80, label: `定时结果验证(${expectedStr})` });
+
+    if (verified) {
+      console.log('[视频号发布助手] 定时日期时间选择验证通过:', dateInput.value);
+      return true;
+    }
+
+    const errText = postTimeWrap?.querySelector('.pub-time-err-tip')?.textContent?.trim() || '';
+    console.error(`[视频号发布助手] 定时日期时间校验未通过: 期望="${expectedStr}", 实际="${dateInput.value}", 错误="${errText}"`);
     return false;
   }
 
   /**
-   * 【重要】选择日期时间
-   * 
-   * 此函数用于在定时发布时选择具体的日期和时间
-   * 
-   * 关键逻辑：
-   * 1. 检查当前显示的月份，通过导航按钮切换到正确的月份
-   * 2. 选择日期
-   * 3. 选择小时和分钟
-   * 4. 点击确定按钮
-   * 
-   * 【警告】不要随意修改此函数，可能导致定时发布失败！
+   * 解析日历面板表头的当前年份与月份（如 "2027年" "01月"）
    */
-  async selectDateTime(host, year, month, day, hour, minute) {
-    console.log('[视频号发布助手] 选择日期时间:', year, month, day, hour, minute);
-    
-    await this.delay(500);
-    
-    const pickerPanels = host.shadowRoot.querySelectorAll('dl[class*="picker"], div[class*="picker"], div[class*="calendar"], .el-picker-panel, .date-picker, .weui-desktop-picker');
-    
-    console.log('[视频号发布助手] 找到选择面板数量:', pickerPanels.length);
-    
-    for (const panel of pickerPanels) {
-      if (!this.isElementVisible(panel)) continue;
-      
-      console.log('[视频号发布助手] 找到可见的日期时间选择面板');
-      
-      const targetMonth = parseInt(month);
-      const targetDay = parseInt(day);
-      
-      const monthNavBtns = panel.querySelectorAll('a, button, [class*="prev"], [class*="next"], [class*="arrow"]');
-      console.debug('[视频号发布助手] 找到导航按钮数量:', monthNavBtns.length);
-      
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const currentMonthText = this.getCurrentMonth(panel);
-        console.debug('[视频号发布助手] 当前显示月份:', currentMonthText, '目标月份:', targetMonth);
-        
-        if (currentMonthText === targetMonth) {
-          console.log('[视频号发布助手] 已切换到正确月份');
-          break;
-        }
-        
-        if (currentMonthText < targetMonth) {
-          const nextBtn = this.findNextMonthButton(panel);
-          if (nextBtn) {
-            console.log('[视频号发布助手] 点击下个月按钮');
-            nextBtn.click();
-            await this.delay(400);
-          } else {
-            break;
-          }
-        } else {
-          const prevBtn = this.findPrevMonthButton(panel);
-          if (prevBtn) {
-            console.log('[视频号发布助手] 点击上个月按钮');
-            prevBtn.click();
-            await this.delay(400);
-          } else {
-            break;
-          }
-        }
-      }
-      
-      const allTds = panel.querySelectorAll('td');
-      console.debug('[视频号发布助手] 找到日期td数量:', allTds.length);
-      
-      for (const td of allTds) {
-        const tdText = (td.textContent || '').trim();
-        const tdClass = (td.className || '').toLowerCase();
-        
-        if (tdText === day && !tdClass.includes('disabled') && !tdClass.includes('prev') && !tdClass.includes('next') && !tdClass.includes('out')) {
-          console.log('[视频号发布助手] 选择日期:', day);
-          td.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          await this.delay(200);
-          td.click();
-          await this.delay(400);
-          break;
-        }
-      }
-      
-      const dtElements = panel.querySelectorAll('dt');
-      for (const dt of dtElements) {
-        const dtClass = dt.className || '';
-        
-        if (dtClass.includes('time') || dtClass.includes('picker')) {
-          console.log('[视频号发布助手] 找到时间选择器dt');
-          dt.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          await this.delay(500);
-          dt.click();
-          await this.delay(1000);
-        }
-      }
-      
-      const ddElements = panel.querySelectorAll('dd');
-      for (const dd of ddElements) {
-        const ddClass = dd.className || '';
-        
-        if (ddClass.includes('time')) {
-          console.log('[视频号发布助手] 找到时间选择器dd');
-          dd.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          await this.delay(200);
-          dd.click();
-          await this.delay(500);
-          
-          const timeLis = dd.querySelectorAll('li');
-          
-          let hourSelected = false;
-          let minuteSelected = false;
-          
-          for (const li of timeLis) {
-            const liText = (li.textContent || '').trim();
-            
-            if (liText === hour && !hourSelected) {
-              console.log('[视频号发布助手] 选择小时:', hour);
-              li.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              await this.delay(200);
-              li.click();
-              await this.delay(300);
-              hourSelected = true;
-            }
-            
-            if (liText === minute && hourSelected && !minuteSelected) {
-              console.log('[视频号发布助手] 选择分钟:', minute);
-              li.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              await this.delay(200);
-              li.click();
-              await this.delay(300);
-              minuteSelected = true;
-            }
-          }
-        }
-      }
-      
-      await this.delay(300);
-      
-      const allButtons = host.shadowRoot.querySelectorAll('button');
-      for (const btn of allButtons) {
-        const btnText = (btn.textContent || '').trim();
-        if ((btnText === '确定' || btnText === '确认') && this.isElementVisible(btn)) {
-          console.log('[视频号发布助手] 点击确定按钮');
-          btn.click();
-          await this.delay(500);
-          break;
-        }
-      }
-      
-      const timeInput = host.shadowRoot.querySelector('input[placeholder*="时间"]');
-      if (timeInput) {
-        timeInput.dispatchEvent(new Event('change', { bubbles: true }));
-        timeInput.dispatchEvent(new Event('blur', { bubbles: true }));
-        await this.delay(200);
-        document.body.click();
-        await this.delay(200);
-        timeInput.blur();
-        await this.delay(500);
-      }
-      
-      return true;
+  getCurrentYearMonth(panel) {
+    const hd = panel.querySelector('.weui-desktop-picker__panel__hd') ||
+               panel.querySelector('[class*="header"], [class*="title"]');
+    if (hd) {
+      const labels = Array.from(hd.querySelectorAll('.weui-desktop-picker__panel__label'))
+        .map(el => (el.textContent || '').trim())
+        .join(' ');
+      const parsed = VPEPure.parsePickerYearMonth(labels || hd.textContent);
+      if (parsed) return parsed;
     }
-    
-    return false;
+    const fallback = VPEPure.parsePickerYearMonth(panel.textContent?.slice(0, 120));
+    if (fallback) return fallback;
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
   }
 
   getCurrentMonth(panel) {
-    const monthDisplay = panel.querySelector('[class*="month"], [class*="title"], .weui-desktop-picker__header, .picker-header');
-    if (monthDisplay) {
-      const text = (monthDisplay.textContent || '').trim();
-      console.debug('[视频号发布助手] 月份显示文本:', text);
-      const monthMatch = text.match(/(\d{4})年(\d{1,2})月|(\d{1,2})月|(\d{4})-(\d{2})/);
-      if (monthMatch) {
-        if (monthMatch[2]) return parseInt(monthMatch[2]);
-        if (monthMatch[3]) return parseInt(monthMatch[3]);
-        if (monthMatch[5]) return parseInt(monthMatch[5]);
-      }
-    }
-    
-    const allSpans = panel.querySelectorAll('span, div');
-    for (const span of allSpans) {
-      const text = (span.textContent || '').trim();
-      if (text.includes('月') && text.length < 20) {
-        console.debug('[视频号发布助手] 找到月份文本:', text);
-        const monthMatch = text.match(/(\d{1,2})月/);
-        if (monthMatch) {
-          return parseInt(monthMatch[1]);
-        }
-      }
-    }
-    
-    return new Date().getMonth() + 1;
+    return this.getCurrentYearMonth(panel).month;
   }
 
   findNextMonthButton(panel) {
+    const direct = panel.querySelector('.weui-desktop-picker__panel__hd .weui-desktop-btn__icon__right');
+    if (direct) return direct;
     const selectors = [
+      '.weui-desktop-btn__icon__right',
       '[class*="next"]',
       '[class*="arrow-right"]',
-      '[class*="right"]',
       'a[title*="下"]',
       'button[title*="下"]'
     ];
-    
     for (const selector of selectors) {
-      const btns = panel.querySelectorAll(selector);
-      for (const btn of btns) {
-        const btnClass = (btn.className || '').toLowerCase();
-        if (btnClass.includes('month') || btnClass.includes('next') || btnClass.includes('right') || btnClass.includes('arrow')) {
-          return btn;
-        }
-      }
+      const btn = panel.querySelector(selector);
+      if (btn) return btn;
     }
-    
-    const allBtns = panel.querySelectorAll('a, button, i, span');
-    for (const btn of allBtns) {
-      const btnClass = (btn.className || '').toLowerCase();
-      const btnTitle = (btn.title || btn.getAttribute('aria-label') || '').toLowerCase();
-      if (btnClass.includes('next') || btnTitle.includes('下') || btnTitle.includes('next')) {
-        return btn;
-      }
-    }
-    
     return null;
   }
 
   findPrevMonthButton(panel) {
+    const direct = panel.querySelector('.weui-desktop-picker__panel__hd .weui-desktop-btn__icon__left');
+    if (direct) return direct;
     const selectors = [
+      '.weui-desktop-btn__icon__left',
       '[class*="prev"]',
       '[class*="arrow-left"]',
-      '[class*="left"]',
       'a[title*="上"]',
       'button[title*="上"]'
     ];
-    
     for (const selector of selectors) {
-      const btns = panel.querySelectorAll(selector);
-      for (const btn of btns) {
-        const btnClass = (btn.className || '').toLowerCase();
-        if (btnClass.includes('month') || btnClass.includes('prev') || btnClass.includes('left') || btnClass.includes('arrow')) {
-          return btn;
-        }
-      }
+      const btn = panel.querySelector(selector);
+      if (btn) return btn;
     }
-    
-    const allBtns = panel.querySelectorAll('a, button, i, span');
-    for (const btn of allBtns) {
-      const btnClass = (btn.className || '').toLowerCase();
-      const btnTitle = (btn.title || btn.getAttribute('aria-label') || '').toLowerCase();
-      if (btnClass.includes('prev') || btnTitle.includes('上') || btnTitle.includes('prev')) {
-        return btn;
-      }
-    }
-    
     return null;
   }
 
@@ -1301,209 +1521,192 @@ class WeixinPublisher {
     return `${year}-${month}-${day} ${hours}:${minutes}`;
   }
 
-  async declareOriginal() {
-    console.log('[视频号发布助手] ========== 开始原创声明流程 ==========');
-    
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const allCheckboxes = host.shadowRoot.querySelectorAll('input[type="checkbox"]');
-        
-        for (const checkbox of allCheckboxes) {
-          const parent = checkbox.closest('label') || checkbox.closest('div') || checkbox.parentElement;
-          const parentText = (parent?.textContent || '').trim();
-          
-          if (parentText.includes('声明原创') || parentText.includes('原创标记')) {
-            console.log('[视频号发布助手] 找到原创声明复选框，父元素文本:', parentText.substring(0, 60));
-            console.log('[视频号发布助手] 复选框当前状态:', checkbox.checked ? '已勾选' : '未勾选');
-            
-            if (!checkbox.checked) {
-              console.log('[视频号发布助手] 步骤1: 点击原创声明复选框');
-              checkbox.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              await this.delay(300);
-              checkbox.click();
-              console.log('[视频号发布助手] 已点击原创声明复选框，等待弹窗加载...');
-              
-              await this.delay(1000);
-              
-              console.log('[视频号发布助手] 步骤2: 处理弹窗...');
-              const popupResult = await this.handleOriginalPopupV2();
-              
-              if (popupResult) {
-                await this.delay(500);
-                console.log('[视频号发布助手] 步骤6: 验证原创声明是否成功...');
-                
-                const newCheckboxState = await this.findOriginalCheckbox();
-                if (newCheckboxState) {
-                  console.log('[视频号发布助手] 原创声明成功！');
-                  return true;
-                }
-              }
-              
-              console.log('[视频号发布助手] 原创声明失败，请手动操作');
-              return false;
-            } else {
-              console.log('[视频号发布助手] 原创声明复选框已勾选，跳过');
-              return true;
-            }
-          }
-        }
+  /**
+   * 查找当前可见的"原创权益"弹窗
+   */
+  findVisibleOriginalDialog(shadow) {
+    if (!shadow) return null;
+    for (const wrp of shadow.querySelectorAll('.weui-desktop-dialog__wrp, .weui-desktop-dialog')) {
+      if (!this.isElementVisible(wrp)) continue;
+      const text = (wrp.textContent || '').trim();
+      if (text.includes('原创权益') || (text.includes('原创声明须知') && wrp.querySelector('.original-proto-wrapper'))) {
+        return wrp;
       }
     }
-    
-    console.log('[视频号发布助手] 未找到原创声明复选框');
-    return false;
+    return null;
+  }
+
+  /**
+   * 准确判断当前是否已真正完成原创声明
+   * 避坑：点击外层 checkbox 打开弹窗瞬间，原生 input.checked 就会变成 true（哪怕随后点取消仍为 true）；
+   * 必须以 AntD 的 .ant-checkbox-checked / .ant-checkbox-wrapper-checked 且弹窗已关闭为准！
+   */
+  isOriginalDeclared(shadow) {
+    if (!shadow) return false;
+    const box = shadow.querySelector('.declare-original-checkbox');
+    if (!box) return false;
+    const isCheckedByClass = !!(
+      box.querySelector('.ant-checkbox-checked') ||
+      box.querySelector('.ant-checkbox-wrapper-checked')
+    );
+    const dialogOpen = !!this.findVisibleOriginalDialog(shadow);
+    return isCheckedByClass && !dialogOpen;
+  }
+
+  /**
+   * 关闭可能滞留的原创弹窗（失败重试前的安全清理）
+   */
+  async dismissOriginalDialogIfOpen(shadow) {
+    const dialog = this.findVisibleOriginalDialog(shadow);
+    if (!dialog) return;
+    const cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      b => (b.textContent || '').trim() === '取消' && this.isElementVisible(b)
+    ) || dialog.querySelector('.weui-desktop-dialog__close-btn');
+    if (cancelBtn) {
+      cancelBtn.click();
+      await this.waitFor(() => !this.findVisibleOriginalDialog(shadow), { timeout: 2000, interval: 60 });
+    }
+  }
+
+  /**
+   * 【重要】声明原创（快速条件等待 + 真实状态校验 + 弹窗安全清理重试）
+   */
+  async declareOriginal() {
+    console.log('[视频号发布助手] ========== 开始原创声明流程 ==========');
+    const shadow = this.getWujieShadow();
+    if (!shadow) {
+      console.log('[视频号发布助手] declareOriginal: 未找到 wujie-app shadow root');
+      return false;
+    }
+
+    if (this.isOriginalDeclared(shadow)) {
+      console.log('[视频号发布助手] 原创声明已勾选（ant-checkbox-checked），直接跳过');
+      return true;
+    }
+
+    return this.withRetry(async () => {
+      await this.dismissOriginalDialogIfOpen(shadow);
+
+      const declareBox = shadow.querySelector('.declare-original-checkbox');
+      const clickTarget = declareBox?.querySelector('input[type="checkbox"]') ||
+                          declareBox?.querySelector('.ant-checkbox-wrapper');
+      if (!declareBox || !clickTarget) {
+        console.log('[视频号发布助手] 未找到原创声明复选框 .declare-original-checkbox');
+        return false;
+      }
+
+      declareBox.scrollIntoView({ behavior: 'instant', block: 'center' });
+      clickTarget.click();
+
+      const dialog = await this.waitFor(() => this.findVisibleOriginalDialog(shadow), {
+        timeout: 5000,
+        interval: 80,
+        label: '原创声明弹窗'
+      });
+
+      if (!dialog) {
+        if (this.isOriginalDeclared(shadow)) return true;
+        console.log('[视频号发布助手] 未检测到原创声明弹窗');
+        return false;
+      }
+
+      const popupOk = await this.handleOriginalPopupV2(dialog, shadow);
+      if (!popupOk) {
+        await this.dismissOriginalDialogIfOpen(shadow);
+        return false;
+      }
+
+      const verified = await this.waitFor(() => this.isOriginalDeclared(shadow), {
+        timeout: 4000,
+        interval: 80,
+        label: '原创声明生效验证'
+      });
+
+      if (verified) {
+        console.log('[视频号发布助手] 原创声明成功（ant-checkbox-checked 已确认）');
+        return true;
+      }
+
+      console.log('[视频号发布助手] 原创声明未生效，清理弹窗准备重试');
+      await this.dismissOriginalDialogIfOpen(shadow);
+      return false;
+    }, { attempts: 2, retryDelay: 300, label: '声明原创' });
   }
 
   async findOriginalCheckbox() {
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const allCheckboxes = host.shadowRoot.querySelectorAll('input[type="checkbox"]');
-        for (const checkbox of allCheckboxes) {
-          const parent = checkbox.closest('label') || checkbox.closest('div') || checkbox.parentElement;
-          const parentText = (parent?.textContent || '').trim();
-          if (parentText.includes('声明原创') || parentText.includes('原创标记')) {
-            console.log('[视频号发布助手] 验证: 原创声明复选框状态:', checkbox.checked ? '已勾选' : '未勾选');
-            return checkbox.checked;
-          }
-        }
-      }
-    }
-    return false;
+    return this.isOriginalDeclared(this.getWujieShadow());
   }
 
-  async handleOriginalPopupV2() {
-    console.log('[视频号发布助手] 步骤3: 查找并勾选确认条款复选框...');
-    
-    let confirmCheckboxClicked = false;
-    let foundConfirmCheckbox = false;
-    
-    for (let retry = 0; retry < 10; retry++) {
-      const shadowHosts = document.querySelectorAll('*');
-      for (const host of shadowHosts) {
-        if (host.shadowRoot) {
-          const allCheckboxes = host.shadowRoot.querySelectorAll('input[type="checkbox"]');
-          
-          for (let i = 0; i < allCheckboxes.length; i++) {
-            const checkbox = allCheckboxes[i];
-            const parent = checkbox.closest('label') || checkbox.closest('div') || checkbox.parentElement;
-            const parentText = (parent?.textContent || '').trim();
-            
-            if (parentText.includes('我已阅读并同意') && parentText.includes('原创声明须知')) {
-              console.log('[视频号发布助手] 找到确认条款复选框！');
-              foundConfirmCheckbox = true;
-              
-              if (!checkbox.checked) {
-                console.log('[视频号发布助手] 勾选确认条款复选框');
-                checkbox.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                await this.delay(300);
-                checkbox.click();
-                await this.delay(300);
-              }
-              confirmCheckboxClicked = true;
-              break;
-            }
-          }
-          
-          if (confirmCheckboxClicked) break;
+  async handleOriginalPopupV2(dialog, shadow) {
+    const targetDialog = dialog || this.findVisibleOriginalDialog(shadow || this.getWujieShadow());
+    if (!targetDialog) return false;
+
+    const protoWrap = await this.waitFor(() => {
+      const wraps = targetDialog.querySelectorAll('.original-proto-wrapper');
+      for (const w of wraps) {
+        if (this.isElementVisible(w)) return w;
+      }
+      return null;
+    }, { timeout: 4000, interval: 80, label: '原创条款复选框' });
+
+    if (!protoWrap) {
+      console.log('[视频号发布助手] 弹窗内未找到可见的 .original-proto-wrapper');
+      return false;
+    }
+
+    const protoCb = protoWrap.querySelector('input[type="checkbox"]');
+    if (!protoCb) return false;
+
+    const isProtoChecked = () => !!(protoWrap.querySelector('.ant-checkbox-checked') || protoCb.checked);
+    if (!isProtoChecked()) {
+      protoCb.click();
+      await this.waitFor(isProtoChecked, { timeout: 2000, interval: 50, label: '原创条款勾选' });
+    }
+
+    const confirmBtn = await this.waitFor(() => {
+      for (const btn of targetDialog.querySelectorAll('button')) {
+        if ((btn.textContent || '').trim() === '声明原创' &&
+            this.isElementVisible(btn) &&
+            !this.isButtonDisabled(btn)) {
+          return btn;
         }
       }
-      
-      if (foundConfirmCheckbox) break;
-      
-      await this.randomDelay();
+      return null;
+    }, { timeout: 4000, interval: 60, label: '声明原创按钮变为可用' });
+
+    if (!confirmBtn) {
+      console.log('[视频号发布助手] "声明原创"按钮仍处于禁用态(weui-desktop-btn_disabled)');
+      return false;
     }
-    
-    if (!foundConfirmCheckbox) {
-      const shadowHosts = document.querySelectorAll('*');
-      for (const host of shadowHosts) {
-        if (host.shadowRoot) {
-          const allElements = host.shadowRoot.querySelectorAll('*');
-          for (const el of allElements) {
-            const text = (el.textContent || '').trim();
-            if (text.includes('我已阅读') && text.length < 500) {
-              const checkbox = el.querySelector('input[type="checkbox"]') || 
-                              el.parentElement?.querySelector('input[type="checkbox"]');
-              
-              if (checkbox && !checkbox.checked) {
-                checkbox.click();
-                await this.randomDelay();
-                foundConfirmCheckbox = true;
-                confirmCheckboxClicked = true;
-                break;
-              }
-            }
-          }
-          if (confirmCheckboxClicked) break;
-        }
-      }
-      
-      if (!foundConfirmCheckbox) {
-        console.log('[视频号发布助手] 仍然未找到确认条款复选框');
-        return false;
-      }
-    }
-    
-    await this.delay(200);
-    
-    console.log('[视频号发布助手] 步骤4-5: 查找并点击声明原创按钮...');
-    
-    for (let retry = 0; retry < 5; retry++) {
-      const shadowHosts = document.querySelectorAll('*');
-      for (const host of shadowHosts) {
-        if (host.shadowRoot) {
-          const buttons = host.shadowRoot.querySelectorAll('button');
-          
-          for (const btn of buttons) {
-            const text = (btn.textContent || '').trim();
-            
-            if (text === '声明原创') {
-              const isDisabled = btn.disabled;
-              const isVisible = this.isElementVisible(btn);
-              
-              if (!isDisabled && isVisible) {
-                console.log('[视频号发布助手] 点击声明原创按钮');
-                btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                await this.delay(200);
-                btn.click();
-                await this.delay(500);
-                console.log('[视频号发布助手] 已点击声明原创按钮，等待弹窗关闭...');
-                return true;
-              }
-            }
-          }
-        }
-      }
-      
-      await this.randomDelay();
-    }
-    
-    console.log('[视频号发布助手] 未找到可点击的声明原创按钮');
-    return false;
+
+    confirmBtn.click();
+    console.log('[视频号发布助手] 已点击"声明原创"确认按钮');
+    return true;
   }
 
   isElementVisible(element) {
     if (!element) return false;
     const style = window.getComputedStyle(element);
-    return style.display !== 'none' && 
-           style.visibility !== 'hidden' && 
-           element.offsetWidth > 0 && 
-           element.offsetHeight > 0;
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
-  async clickPublish(videoName, videoIndex, totalVideos, scheduledFlag = false) {
-    console.log('[视频号发布助手] 查找发布按钮...');
-    
+  /**
+   * 查找页面上最优的可见"发表/发布"按钮（不过滤禁用态，供门禁轮询使用）
+   */
+  findPublishButton(shadow) {
     const p1Texts = this.overrides.publishButtonTextsP1 || ['发表', '发布'];
     const p2Texts = this.overrides.publishButtonTextsP2 || ['立即发表', '立即发布'];
-    const buttons = document.querySelectorAll('button');
+    const roots = [shadow || this.getWujieShadow(), document].filter(Boolean);
     const publishButtons = [];
-    
-    for (const btn of buttons) {
-      const text = (btn.textContent || '').trim();
-      
-      if (this.isElementVisible(btn) && !btn.disabled) {
+
+    for (const root of roots) {
+      for (const btn of root.querySelectorAll('button')) {
+        if (!this.isElementVisible(btn)) continue;
+        const text = (btn.textContent || '').trim();
         if (p1Texts.includes(text)) {
           publishButtons.push({ btn, text, priority: 1 });
         } else if (p2Texts.includes(text)) {
@@ -1513,63 +1716,62 @@ class WeixinPublisher {
         }
       }
     }
-    
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const shadowButtons = host.shadowRoot.querySelectorAll('button');
-        
-        for (const btn of shadowButtons) {
-          const text = (btn.textContent || '').trim();
-          
-          if (this.isElementVisible(btn) && !btn.disabled) {
-            if (p1Texts.includes(text)) {
-              publishButtons.push({ btn, text, priority: 1 });
-            } else if (p2Texts.includes(text)) {
-              publishButtons.push({ btn, text, priority: 2 });
-            } else if ((text.includes('发表') || text.includes('发布')) && !text.includes('定时')) {
-              publishButtons.push({ btn, text, priority: 3 });
-            }
-          }
-        }
-      }
-    }
-    
+
     publishButtons.sort((a, b) => a.priority - b.priority);
-    
-    if (publishButtons.length > 0) {
-      const { btn, text } = publishButtons[0];
-      console.log('[视频号发布助手] 找到发布按钮:', text);
-      
-      await this.delay(500);
-      
+    return publishButtons[0]?.btn || null;
+  }
+
+  async clickPublish(videoName, videoIndex, totalVideos, scheduledFlag = false) {
+    console.log('[视频号发布助手] 查找并等待发布按钮就绪...');
+    const shadow = this.getWujieShadow();
+
+    // 弱网与大视频兜底门禁：必须等待发表按钮去除 weui-desktop-btn_disabled 才允许进入提交！
+    const readyBtn = await this.waitFor(() => {
+      const btn = this.findPublishButton(shadow);
+      return btn && !this.isButtonDisabled(btn) ? btn : null;
+    }, { timeout: 60000, interval: 400, label: '发表按钮解除禁用' });
+
+    if (this.aborted) return;
+
+    if (readyBtn) {
+      const text = (readyBtn.textContent || '').trim();
+      console.log('[视频号发布助手] 发表按钮已就绪，点击:', text);
+      readyBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+      await this.delay(150);
+
       if (this.aborted) return;
-      if (!btn.isConnected || btn.disabled) throw new Error('发布按钮暂不可用');
+      if (!readyBtn.isConnected || this.isButtonDisabled(readyBtn)) {
+        throw new Error('发布按钮暂不可用');
+      }
+      // 保留 v2.11.0 并发框架提交锁：先向 background 申请提交权，防止多框架重复点击或与超时竞态
       if (!await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex }) || this.aborted) {
         this.aborted = true;
         return;
       }
-      btn.click();
+      readyBtn.click();
       console.log('[视频号发布助手] 已点击发布按钮');
-      
+
       // 进入安全边界：已实际提交发布请求，background 禁止自动重试
       this.clickedPublish = true;
       this.reportStage('clicked', videoIndex);
-      
+
       this.notifyProgress('验证发布结果...', videoIndex + 1, totalVideos, 'publishing');
-      
-      // 主动验证发布结果（不依赖 tabs.onUpdated URL 跳转，wujie iframe 内跳转检测不到）
+
       const result = await this.verifyPublishAfterClick(videoIndex);
       this.reportPublishDone(videoIndex, videoName, {
         status: result.status, error: result.error, scheduled: scheduledFlag
       });
-      
+
       return { success: true };
     }
-    
-    console.log('[视频号发布助手] 未找到合适的发布按钮');
-    // 没找到按钮 = 未点击 = 仍可安全重试；上报失败让 background 处理
-    this.reportPublishDone(videoIndex, videoName, { status: 'failed', error: '未找到发布按钮' });
+
+    const existsBtn = this.findPublishButton(shadow);
+    const errMsg = existsBtn
+      ? '发表按钮60秒内仍处于禁用状态（可能视频尚未上传完成或表单校验未通过）'
+      : '未找到发布按钮';
+    console.error('[视频号发布助手]', errMsg);
+    // 未实际点击发布 → 仍处于安全阶段，上报失败由 background 决定重试
+    this.reportPublishDone(videoIndex, videoName, { status: 'failed', error: errMsg });
     return { success: false };
   }
 
@@ -1606,23 +1808,34 @@ class WeixinPublisher {
     return { status: 'unknown', error: '60秒内未检测到发布结果，请人工确认' };
   }
 
+  /**
+   * 定向关闭残留的日期时间/活动/位置弹层，避免无差别点击页面上的 .close 按钮误删已挂载链接
+   */
   async closeAllPickers() {
-    document.body.click();
-    await this.delay(200);
-    
-    const shadowHosts = document.querySelectorAll('*');
-    for (const host of shadowHosts) {
-      if (host.shadowRoot) {
-        const closeButtons = host.shadowRoot.querySelectorAll('button[class*="close"], .close, [aria-label="关闭"]');
-        for (const btn of closeButtons) {
-          if (this.isElementVisible(btn)) {
-            btn.click();
-            await this.delay(200);
-          }
-        }
+    const shadow = this.getWujieShadow();
+    if (shadow) {
+      const timeDd = shadow.querySelector('dl.weui-desktop-picker__time > dd.weui-desktop-picker__dd__time');
+      if (timeDd && this.isElementVisible(timeDd)) {
+        shadow.querySelector('dl.weui-desktop-picker__time .weui-desktop-icon__time')?.click();
+        await this.delay(80);
+      }
+      const dateDd = shadow.querySelector('dl.weui-desktop-picker__date-time > dd.weui-desktop-picker__dd');
+      if (dateDd && this.isElementVisible(dateDd)) {
+        shadow.querySelector('dl.weui-desktop-picker__date-time > dt .weui-desktop-picker__icon-wrap')?.click();
+        await this.delay(80);
+      }
+      const actFilter = shadow.querySelector('.activity-filter-wrap');
+      if (actFilter && this.isElementVisible(actFilter)) {
+        shadow.querySelector('.activity-display-wrap')?.click();
+        await this.delay(80);
+      }
+      const locFilter = shadow.querySelector('.location-filter-wrap');
+      if (locFilter && this.isElementVisible(locFilter)) {
+        shadow.querySelector('.position-display-wrap')?.click();
+        await this.delay(80);
       }
     }
-    
+
     const escEvent = new KeyboardEvent('keydown', {
       key: 'Escape',
       code: 'Escape',
@@ -1631,7 +1844,7 @@ class WeixinPublisher {
       bubbles: true
     });
     document.dispatchEvent(escEvent);
-    await this.delay(200);
+    await this.delay(80);
   }
 
   notifyProgress(step, current, total, status) {

@@ -100,6 +100,32 @@ MV3 Service Worker 无事件 30 秒后可能被回收，内存态全部丢失。
   content script 通过 `VPEPure` 全局对象使用，background 通过 `importScripts` 使用
 - 平台改版应急：优先通过 `storage.local.selectorOverrides` 覆盖选择器，再考虑改代码
 
+## 视频号页面自动化踩坑与约束（v2.11.1 实测沉淀）
+
+后续 AI 或开发者修改 `chrome-extension/content/weixin.js` 前，务必遵守以下经微信视频号真实发表页（`wujie-app` 微前端 + Vue 2 + WeUI/AntD）抓包与 DOM 实测验证的硬约束：
+
+1. **所有表单 DOM 均在 `wujie-app` 的 `shadowRoot` 内**
+   - 统一通过 `this.getWujieShadow()` 获取根节点；不要只在主 `document` 查询表单元素（曾导致 `waitForUploadComplete` 永远超时）。
+   - Content Script 运行在 Chrome Isolated World，无法直接访问页面 Vue 实例（`__vue__`），所有操作与校验必须基于标准 DOM/CSS 类名/事件与 `background` 请求拦截。
+2. **WeUI 按钮禁用不设原生 `disabled` 属性**
+   - 「声明原创」「发表」等按钮禁用时原生 `btn.disabled === false`，仅带有 `weui-desktop-btn_disabled` 类名。判断按钮可用必须统一用 `this.isButtonDisabled(btn)`；点击「发表」前必须等待其解除禁用，绝不点击灰按钮导致 `beginSubmit`/`clickedPublish` 锁死。
+3. **活动搜索框无防抖且无请求竞态保护（严禁逐字输入）**
+   - `mp-search` 的 `@input` 会对每次 `input` 事件立刻发出 `post_search_event` 请求，且不做防抖与旧响应丢弃。先清空派发 `""` 或逐字派发 `input` 会导致慢返回的单字请求（如 `"便"` 耗时 `1859ms`）覆盖完整词（`"便当小家"` `1201ms`）的正确结果。
+   - **铁律**：一次性写入完整 `searchInput.value = activityName` 并**只派发 1 次** `new Event('input', { bubbles: true })`。
+   - 活动搜索框实际宽度约 `508px`，不可用 `width < 500` 兜底（会误选 `334px` 短标题框）；结果校验不得用 `includes('小游戏')` 放行错选。
+4. **原创声明原生 `checkbox.checked` 存在假阳性**
+   - 点击外层复选框弹出「原创权益」弹窗瞬间，原生 `input.checked` 即变为 `true`（即使弹窗点「取消」仍保持 `true`）。真实已声明状态唯一依据是 `.declare-original-checkbox .ant-checkbox-checked` 且弹窗已关闭。
+   - 页面 DOM 存在 2 个 `.original-proto-wrapper`（仅弹窗内可见），且 `<label>` 文本为空，必须限定在当前可见 `.weui-desktop-dialog__wrp` 内勾选并等待按钮去掉 `weui-desktop-btn_disabled`。
+5. **定时发布日期时间选择器（`mp-date-picker` + `mp-time-picker`）特殊机制**
+   - 打开日历：`input` 监听 `focus`（打开），`.weui-desktop-picker__icon-wrap` 监听 `click`（toggle 开关），避免先 `focus` 再盲目 `click` 导致立刻关掉。
+   - 翻月：表头为两个独立 `<span>`（`2027年` / `01月`），必须用 `VPEPure.compareYearMonth` 按年月翻页以支持跨年；翻月按钮为 `.weui-desktop-btn__icon__left` / `__right`。
+   - 选日：日期数字无前导零（`"1"~"9"`），且 `weui-desktop-picker__faded` / `weui-desktop-picker__disabled` 挂在 `<a>` 而非 `<td>` 上，必须过滤后按整数匹配并点击 `<a>`。
+   - 选时分：小时与分钟在独立的 `ol.weui-desktop-picker__time__hour` 与 `ol.weui-desktop-picker__time__minute` 两列，必须分列选择，且严格按「先选日期 → 再选小时 → 最后选分钟」顺序以解锁禁用态。
+   - **提交生效**：无「确定」按钮，必须**先关闭内层时间面板**触发 `picker-hide` → `handleTimeSelect` 才会提交到 `postStore.effectiveTime`，最后关外层日期面板并校验 `input.value` 且无 `.pub-time-err-tip`。
+   - **双保险兜底**：上传耗时可能令预设时间过期，先通过 `VPEPure.ensureFutureScheduleTime` 校准；同时 `background.js` 持久化 `expectedTimestamp` 并在 `post_create` 请求阶段兜底改写 `effectiveTime`，不定时/切换视频时显式清空防止残留。
+6. **等待策略与后台兼容原则**
+   - 禁止新增无条件长 `delay(2000)` / `delay(3000)`；统一使用 `this.waitFor(predicate, { timeout, interval })`（底层复用支持隐藏标签页委托后台 `waitForStep` 的 `this.delay`）+ 明确终态校验 + `this.withRetry` 安全重试。
+
 ## 本地开发
 
 ```bash
