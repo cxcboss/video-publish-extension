@@ -297,3 +297,60 @@ test('setExpectedTimestamp 同步定时时间与顺延结果，不定时任务�
   await send({ action: 'setExpectedTimestamp', timestamp: null });
   assert.equal(state.expectedTimestamp, null);
 });
+
+test('队列预排程严格递增且单条重试时间不变；抖音绝不挂载 chrome.debugger', async () => {
+  const { context, listeners } = await startWorker();
+  const attachedTabs = [];
+  context.chrome.debugger.attach = async ({ tabId }) => { attachedTabs.push(tabId); };
+
+  const tasks = context.VPEPure.publishTasks([{ name: '1.mp4' }, { name: '2.mp4' }, { name: '3.mp4' }], ['douyin', 'weixin']);
+  await context.handleStartPublishFlow({
+    videos: tasks,
+    platform: 'douyin',
+    settings: { scheduledPublish: true, scheduleTime: '2027-03-01T10:00', autoRetry: true, maxRetries: 2 }
+  });
+  const state = vm.runInContext('publishState', context);
+
+  // 1. 抖音任务不附加 debugger
+  assert.deepEqual(attachedTabs, []);
+
+  // 2. 验证每个平台预分配时间严格递增
+  for (const platform of ['douyin', 'weixin']) {
+    const group = state.videos.filter(v => v.platform === platform);
+    for (let i = 1; i < group.length; i++) {
+      const prev = context.VPEPure.parseDateTimeStr(group[i - 1].scheduledTime).timestamp;
+      const cur = context.VPEPure.parseDateTimeStr(group[i].scheduledTime).timestamp;
+      assert.ok(cur - prev >= 40 * 60000 && cur - prev <= 88 * 60000);
+    }
+  }
+
+  // 3. 同一条视频多次查询（含失败重试后）拿到完全一致的确定性时间
+  const getTime = (videoIndex) => new Promise(resolve => listeners.message(
+    { action: 'getScheduledTime', videoIndex, firstVideoScheduled: true },
+    { tab: { id: state.targetTabId } },
+    resolve
+  ));
+  const firstCall = (await getTime(0)).scheduledTime;
+  assert.equal(firstCall, '2027-03-01 10:00');
+  await context.handlePublishCompleted({ videoIndex: 0, status: 'failed' });
+  const afterRetry = (await getTime(0)).scheduledTime;
+  assert.equal(afterRetry, firstCall);
+
+  // 4. 切换到视频号且定时发布时才会附加 debugger；未勾定时发布时首条也不附加，仅第2条起附加
+  state.platform = 'weixin';
+  assert.equal(context.needsDebugger(state), true);
+  state.settings.scheduledPublish = false;
+  state.currentIndex = 3; // 视频号第 0 条（platformIndex = 0）
+  assert.equal(context.needsDebugger(state), false);
+  state.currentIndex = 4; // 视频号第 1 条（platformIndex = 1）
+  assert.equal(context.needsDebugger(state), true);
+  state.platform = 'douyin';
+  assert.equal(context.needsDebugger(state), false);
+
+  // 5. 抖音走预排程未调用 getScheduledTime，结算记录仍应写入当前视频自身的 scheduledTime
+  state.currentIndex = 1;
+  state.taskScheduledTime = null;
+  const expectedSecondTime = state.videos[1].scheduledTime;
+  await context.handlePublishCompleted({ videoIndex: 1, status: 'success', scheduled: true });
+  assert.equal(state.publishRecords.at(-1).scheduledTime, expectedSecondTime);
+});

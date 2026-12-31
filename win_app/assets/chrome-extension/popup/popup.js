@@ -46,7 +46,7 @@ class PopupController {
   async serverBaseUrl() {
     try {
       const d = await chrome.storage.local.get('serverPort');
-      const port = parseInt(d.serverPort, 10) || 3000;
+      const port = VPEPure.normalizeServerPort(d.serverPort, 3000);
       return `http://localhost:${port}`;
     } catch (_) { return 'http://localhost:3000'; }
   }
@@ -70,6 +70,11 @@ class PopupController {
       document.getElementById('schedule-time-wrap').classList.toggle('hidden', !e.target.checked);
       this.updateScheduleHint();
     });
+    document.getElementById('schedule-time').addEventListener('change', () => {
+      this.scheduleExpiredNotice = false;
+      this.updateScheduleHint();
+      this.saveSettings();
+    });
     for (const [id, key] of [['custom-topics', 'customTopics'], ['custom-activity', 'customActivity']]) {
       document.getElementById(id + '-enabled').addEventListener('change', (e) => {
         document.getElementById(id + '-wrap').classList.toggle('hidden', !e.target.checked);
@@ -91,7 +96,26 @@ class PopupController {
         chrome.storage.local.set({ [p + 'Activity']: e.target.value }).catch(console.error);
       });
     }
-    document.getElementById('server-port').addEventListener('change', () => { this.saveSettings(); this.checkServerStatus(); });
+    document.getElementById('server-port').addEventListener('change', async () => {
+      const portInput = document.getElementById('server-port');
+      const port = VPEPure.normalizeServerPort(portInput.value, 3000);
+      portInput.value = port;
+      this.updateServerHintCmd(port);
+      await this.saveSettings();
+      await this.checkServerStatus();
+    });
+    const reloadCopyBtn = document.getElementById('reload-copy-btn');
+    if (reloadCopyBtn) {
+      reloadCopyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText('chrome://extensions');
+          reloadCopyBtn.textContent = '已复制';
+          setTimeout(() => { reloadCopyBtn.textContent = '复制地址'; }, 2500);
+        } catch (_) {
+          this.updateStatus('请手动打开 chrome://extensions 并点刷新');
+        }
+      });
+    }
     const restoreBtn = document.getElementById('restore-btn');
     if (restoreBtn) restoreBtn.addEventListener('click', () => this.restoreLastQueue());
     const retryBannerBtn = document.getElementById('retry-banner-btn');
@@ -111,6 +135,30 @@ class PopupController {
 
   // ========== 服务状态 ==========
 
+  updateServerHintCmd(port) {
+    const cmd = document.getElementById('server-cmd');
+    if (!cmd) return;
+    cmd.textContent = port === 3000
+      ? 'cd local-server && node server.js'
+      : `cd local-server && PORT=${port} node server.js`;
+  }
+
+  updateReloadBanner(diskVersion) {
+    const banner = document.getElementById('reload-banner');
+    const textEl = document.getElementById('reload-banner-text');
+    if (!banner || !textEl) return;
+    const runningVersion = chrome.runtime.getManifest?.()?.version || '';
+    if (diskVersion && runningVersion && VPEPure.compareVersions(diskVersion, runningVersion) !== 0) {
+      const cmp = VPEPure.compareVersions(diskVersion, runningVersion);
+      textEl.textContent = cmp > 0
+        ? `磁盘插件已更新至 v${diskVersion}（当前 v${runningVersion}），请到 chrome://extensions 点击刷新生效`
+        : `磁盘插件版本为 v${diskVersion}（当前运行 v${runningVersion}），请到 chrome://extensions 刷新同步`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
   async checkServerStatus() {
     const dot = document.getElementById('status-dot');
     const text = document.getElementById('status-text');
@@ -121,16 +169,22 @@ class PopupController {
     try {
       const base = await this.serverBaseUrl();
       const r = await fetch(`${base}/health`);
-      this.checkShutdownSupport(base, r).catch(() => {});
-      if (r.ok) { dot.className = 'status-dot on'; text.textContent = '服务已连接'; hint.classList.add('hidden'); return; }
+      if (r.ok) {
+        const health = await r.json().catch(() => ({}));
+        this.updateReloadBanner(health.diskExtensionVersion);
+        this.checkShutdownSupport(base, health).catch(() => {});
+        dot.className = 'status-dot on'; text.textContent = '服务已连接'; hint.classList.add('hidden');
+        return;
+      }
     } catch (_) {}
+    this.updateReloadBanner(null);
     dot.className = 'status-dot off'; text.textContent = '服务未启动'; hint.classList.remove('hidden');
   }
 
-  async checkShutdownSupport(base, response) {
+  async checkShutdownSupport(base, health) {
     if ((await chrome.runtime.getPlatformInfo()).os !== 'win') return;
     document.getElementById('shutdown-wrap').classList.remove('hidden');
-    if (base !== 'http://localhost:3000' || !(await response.json()).windowsShutdown) return;
+    if (!health?.windowsShutdown) return;
     const available = await chrome.runtime.sendMessage({ action: 'shutdownAvailable' });
     if (!available || base !== await this.serverBaseUrl()) return;
     document.getElementById('auto-shutdown').disabled = false;
@@ -157,13 +211,27 @@ class PopupController {
       for (const p of ['douyin', 'weixin']) document.getElementById(p + '-activity').value = r[p + 'Activity'] || '';
       if (typeof r.customActivity === 'string') document.getElementById('custom-activity').value = r.customActivity;
       if (r.scheduledPublish) { document.getElementById('scheduled-publish').checked = true; document.getElementById('schedule-time-wrap').classList.remove('hidden'); }
-      if (r.scheduleTime) document.getElementById('schedule-time').value = r.scheduleTime;
-      else this.setDefaultScheduleTime();
+      this.scheduleExpiredNotice = false;
+      if (r.scheduleTime) {
+        const parsed = VPEPure.parseDateTimeStr(r.scheduleTime);
+        if (parsed && parsed.timestamp >= Date.now() + 2 * 60000) {
+          document.getElementById('schedule-time').value = r.scheduleTime;
+        } else {
+          // 恢复的定时时间已过期，自动更新为当前 +10 分钟并写回持久化，避免反复过期提醒
+          this.setDefaultScheduleTime();
+          this.scheduleExpiredNotice = true;
+          chrome.storage.local.set({ scheduleTime: document.getElementById('schedule-time').value }).catch(() => {});
+        }
+      } else {
+        this.setDefaultScheduleTime();
+      }
       document.getElementById('auto-retry').checked = r.autoRetry !== false;
       document.getElementById('retry-failure').checked = (r.retryFailure ?? r.autoRetry) !== false;
       if (r.maxRetries) document.getElementById('max-retries').value = r.maxRetries;
       if (r.timeoutSeconds) document.getElementById('timeout-seconds').value = r.timeoutSeconds;
-      if (r.serverPort) document.getElementById('server-port').value = r.serverPort;
+      const port = VPEPure.normalizeServerPort(r.serverPort, 3000);
+      document.getElementById('server-port').value = port;
+      this.updateServerHintCmd(port);
       this.updateOptions();
     } catch (e) { console.error(e); }
   }
@@ -184,7 +252,7 @@ class PopupController {
         retryFailure: document.getElementById('retry-failure').checked,
         maxRetries: readNumber('max-retries'),
         timeoutSeconds: readNumber('timeout-seconds'),
-        serverPort: parseInt(document.getElementById('server-port').value) || 3000
+        serverPort: VPEPure.normalizeServerPort(document.getElementById('server-port').value, 3000)
       });
     } catch (e) { console.error(e); }
   }
@@ -203,9 +271,12 @@ class PopupController {
 
   updateScheduleHint() {
     const on = document.getElementById('scheduled-publish').checked;
-    document.getElementById('schedule-hint').textContent = this.selectedPlatforms.includes('weixin')
+    const baseText = this.selectedPlatforms.includes('weixin')
       ? (on ? '各平台首条使用设定时间，后续间隔 40 至 88 分钟。' : '视频号首条立即发布，后续间隔 40 至 88 分钟。')
       : '抖音使用平台原生定时发布。';
+    document.getElementById('schedule-hint').textContent = (on && this.scheduleExpiredNotice)
+      ? `${baseText}（上次保存时间已过期，已自动刷新为 10 分钟后）`
+      : baseText;
   }
 
   selectPlatform(p) {
@@ -343,12 +414,16 @@ class PopupController {
       const status = this.videoStatuses[i] || 'pending';
       const isSkipped = status === 'skipped';
       const original = v.platform === 'weixin' && VPEPure.shouldDeclareOriginal(v.name, this.queueSettings);
+      const shortSchedule = typeof v.scheduledTime === 'string' && v.scheduledTime.length >= 16
+        ? v.scheduledTime.slice(5, 16)
+        : '';
       const retries = this.videoRetries[i] || 0;
       const showConfirm = this.isPublishing && this.skipConfirmIndex === i;
       return `<div class="queue-item${isSkipped ? ' skipped' : ''}" data-index="${i}">
         <span class="dot ${status}"></span>
         <span class="queue-platform">${platformLabel(v.platform)}</span>
         <span class="queue-name" title="${this.escapeHtml(v.name)}">${i+1}. ${this.escapeHtml(v.name)}</span>
+        ${shortSchedule ? `<span class="queue-schedule" title="计划定时发布: ${this.escapeHtml(v.scheduledTime)}">${this.escapeHtml(shortSchedule)}</span>` : ''}
         ${original ? '<span class="queue-original">原创</span>' : ''}
         ${retries > 0 ? `<span class="queue-retry">重试${retries}次</span>` : ''}
         ${isSkipped ? '<span class="queue-status">已跳过</span>' : ''}
@@ -574,6 +649,15 @@ class PopupController {
         activities[p + 'Activity'] = input.value.trim();
       }
     }
+    let scheduleTimeValue = document.getElementById('schedule-time').value;
+    const scheduledPublishChecked = document.getElementById('scheduled-publish').checked;
+    if (scheduledPublishChecked && scheduleTimeValue) {
+      const calibrated = VPEPure.ensureFutureScheduleTime(scheduleTimeValue, 5);
+      if (calibrated?.adjusted) {
+        scheduleTimeValue = calibrated.scheduledTime.replace(' ', 'T');
+        document.getElementById('schedule-time').value = scheduleTimeValue;
+      }
+    }
     const power = document.getElementById('auto-shutdown');
     const settings = {
       declareOriginal: document.getElementById('declare-original').checked,
@@ -581,29 +665,30 @@ class PopupController {
       autoShutdown: !power.disabled && power.checked,
       customTopicsEnabled, customTopics,
       customActivityEnabled, customActivity,
-      scheduledPublish: document.getElementById('scheduled-publish').checked,
-      scheduleTime: document.getElementById('schedule-time').value,
+      scheduledPublish: scheduledPublishChecked,
+      scheduleTime: scheduleTimeValue,
       autoRetry: document.getElementById('auto-retry').checked,
       retryFailure: document.getElementById('retry-failure').checked,
       maxRetries: readNumber('max-retries'),
       timeoutSeconds: readNumber('timeout-seconds')
     };
 
-    this.taskQueue = tasks;
+    const scheduledTasks = VPEPure.assignScheduledTimes(tasks, settings);
+    this.taskQueue = scheduledTasks;
     this.queueSettings = settings;
-    this.videoStatuses = tasks.map(() => 'pending');
+    this.videoStatuses = scheduledTasks.map(() => 'pending');
     this.videoRetries = [];
     this.skipConfirmIndex = -1;
     this.setPublishButtonState(true);
     this.renderQueue();
     this.publishStartTime = Date.now();
-    this.startPublishTimer(platformLabel(tasks[0].platform), 0, tasks.length, 0, settings.timeoutSeconds);
+    this.startPublishTimer(platformLabel(scheduledTasks[0].platform), 0, scheduledTasks.length, 0, settings.timeoutSeconds);
     power.checked = false;
-    this.saveSettings();
+    await this.saveSettings();
     try {
       const r = await chrome.runtime.sendMessage({
-        action: 'startPublishFlow', videos: tasks, settings,
-        videoPath: this.videoPath, platform: tasks[0].platform
+        action: 'startPublishFlow', videos: scheduledTasks, settings,
+        videoPath: this.videoPath, platform: scheduledTasks[0].platform
       });
       if (!r?.success) throw new Error(r?.error || '启动失败');
     } catch (e) {
@@ -742,26 +827,34 @@ class PopupController {
     mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
     mask.querySelector('#dir-ok').onclick = () => {
       const p = mask.dataset.path || '';
-      if (p) { document.getElementById('video-path').value = p; this.videoPath = p; this.loadVideos(p); }
+      if (p && p !== '__DRIVES__') { document.getElementById('video-path').value = p; this.videoPath = p; this.loadVideos(p); }
       mask.remove();
     };
-    this.loadDir(mask, cur || '/');
+    this.loadDir(mask, cur);
   }
 
   async loadDir(mask, dir) {
     const list = mask.querySelector('#dir-list');
     const pathEl = mask.querySelector('#dir-path');
-    pathEl.textContent = dir; mask.dataset.path = dir;
+    pathEl.textContent = dir === '__DRIVES__' ? '此电脑（选择磁盘）' : (dir || '加载默认目录...');
+    mask.dataset.path = dir;
     list.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-3)">加载中...</div>';
     try {
       const base = await this.serverBaseUrl();
-      const r = await fetch(`${base}/api/directories?path=${encodeURIComponent(dir)}`);
+      const qs = dir ? `?path=${encodeURIComponent(dir)}` : '';
+      const r = await fetch(`${base}/api/directories${qs}`);
+      if (!r.ok) throw new Error(String(r.status));
       const d = await r.json();
+      const curPath = typeof d.currentPath === 'string' ? d.currentPath : dir;
+      pathEl.textContent = d.isDriveRoot ? '此电脑（选择磁盘）' : curPath;
+      mask.dataset.path = d.isDriveRoot ? '' : curPath;
+      const okBtn = mask.querySelector('#dir-ok');
+      if (okBtn) okBtn.disabled = !!d.isDriveRoot;
       const dirs = d.directories || [];
       let html = '';
-      if (dir !== '/' && dir !== d.parentPath) {
-        const parent = d.parentPath || dir.split('/').slice(0, -1).join('/') || '/';
-        html += `<div class="dir-item up" data-path="${this.escapeHtml(parent)}"><span class="arrow">▴</span>返回上级</div>`;
+      if (!d.isDriveRoot && d.parentPath && d.parentPath !== curPath) {
+        const upLabel = d.parentPath === '__DRIVES__' ? '返回磁盘列表' : '返回上级';
+        html += `<div class="dir-item up" data-path="${this.escapeHtml(d.parentPath)}"><span class="arrow">▴</span>${upLabel}</div>`;
       }
       // 目录名/路径为用户可控文本（本地目录名可含 HTML 特殊字符），必须转义
       html += dirs.map(dd => `<div class="dir-item" data-path="${this.escapeHtml(dd.path)}"><span class="arrow">▸</span>${this.escapeHtml(dd.name)}</div>`).join('');
@@ -865,6 +958,12 @@ class PopupController {
         } else {
           banner.classList.add('hidden');
         }
+      }
+      // 顺带轻量检测磁盘扩展版本是否已由桌面 APP 更新，实时提醒去 Chrome 刷新
+      const hr = await fetch(`${base}/health`);
+      if (hr.ok) {
+        const health = await hr.json().catch(() => ({}));
+        this.updateReloadBanner(health.diskExtensionVersion);
       }
     } catch (_) {}
   }

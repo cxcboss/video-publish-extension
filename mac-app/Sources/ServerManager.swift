@@ -2,12 +2,56 @@ import Foundation
 import AppKit
 import Network
 
+/// 每次服务启动独立的日志与冲突检测会话，避免快速重启时跨代误关新进程句柄
+private final class LaunchLogSession: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.cxcboss.video-publisher.launch-log")
+    private var handle: FileHandle?
+    private var portConflict = false
+
+    init(handle: FileHandle?) {
+        self.handle = handle
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        let hitConflict = String(decoding: data, as: UTF8.self).contains("EADDRINUSE")
+        queue.async {
+            if hitConflict { self.portConflict = true }
+            try? self.handle?.write(contentsOf: data)
+        }
+    }
+
+    /// 进程退出时同步排空尾字节并关闭局部文件句柄，返回是否检测到端口占用
+    func finishAndClose(remainingData: Data) -> Bool {
+        return queue.sync {
+            if !remainingData.isEmpty {
+                if String(decoding: remainingData, as: UTF8.self).contains("EADDRINUSE") {
+                    self.portConflict = true
+                }
+                try? self.handle?.write(contentsOf: remainingData)
+            }
+            try? self.handle?.close()
+            self.handle = nil
+            return self.portConflict
+        }
+    }
+}
+
+enum PortUpdateResult {
+    case success(Int)
+    case failure(String)
+}
+
 class ServerManager: ObservableObject {
     @Published var isRunning = false
     @Published var statusText = "检测中..."
     @Published var serverError = ""
+    @Published var port: Int
+    @Published var hasManagedProcess = false
 
+    private static let portDefaultsKey = "serverPort"
     private var process: Process?
+    private var isStopping = false
 
     private var projectRoot: String {
         URL(fileURLWithPath: Bundle.main.bundlePath)
@@ -31,6 +75,28 @@ class ServerManager: ObservableObject {
     var serverDir: String { (sourceRoot as NSString).appendingPathComponent("local-server") }
     var extSource: String { (sourceRoot as NSString).appendingPathComponent("chrome-extension") }
     var extensionDest: String { support.appendingPathComponent("chrome-extension").path }
+    var logDirURL: URL { support.appendingPathComponent("logs") }
+    var logFileURL: URL { logDirURL.appendingPathComponent("server.log") }
+    var canEditPort: Bool { !isRunning && !hasManagedProcess }
+
+    init() {
+        let saved = UserDefaults.standard.integer(forKey: Self.portDefaultsKey)
+        self.port = (1024...65535).contains(saved) ? saved : 3000
+    }
+
+    /// 更新并持久化本地服务端口（仅在服务已停止时允许修改，防止受管子进程与 UI 端口脱节）
+    func updatePort(_ newPort: Int) -> PortUpdateResult {
+        guard canEditPort else {
+            return .failure("请先停止服务后再修改端口")
+        }
+        guard (1024...65535).contains(newPort) else {
+            return .failure("端口范围须为 1024~65535")
+        }
+        port = newPort
+        UserDefaults.standard.set(newPort, forKey: Self.portDefaultsKey)
+        checkStatus()
+        return .success(newPort)
+    }
 
     // MARK: - 自动释放插件
 
@@ -46,13 +112,14 @@ class ServerManager: ObservableObject {
     // MARK: - 端口检测（用 HTTP health 接口）
 
     func checkStatus() {
-        guard let url = URL(string: "http://127.0.0.1:3000/health") else { return }
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+        let currentPort = port
+        guard let url = URL(string: "http://127.0.0.1:\(currentPort)/health") else { return }
+        let task = URLSession.shared.dataTask(with: url) { [weak self] _, response, _ in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.port == currentPort else { return }
                 if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                     self.isRunning = true
-                    self.statusText = "服务运行中 (端口 3000)"
+                    self.statusText = "服务运行中 (端口 \(currentPort))"
                     self.serverError = ""
                 } else {
                     self.isRunning = false
@@ -72,6 +139,23 @@ class ServerManager: ObservableObject {
 
     // MARK: - 启动服务
 
+    private func openLogHandleForLaunch() -> FileHandle? {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logDirURL, withIntermediateDirectories: true)
+        UpdateService.rotateLogFile(at: logFileURL)
+        if !fm.fileExists(atPath: logFileURL.path) {
+            fm.createFile(atPath: logFileURL.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: logFileURL) else { return nil }
+        _ = try? handle.seekToEnd()
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let header = "\n=== 启动本地服务 (\(stamp), PORT=\(port)) ===\n"
+        if let data = header.data(using: .utf8) {
+            try? handle.write(contentsOf: data)
+        }
+        return handle
+    }
+
     func startServer() {
         if isRunning || process?.isRunning == true { return }
 
@@ -90,29 +174,87 @@ class ServerManager: ObservableObject {
             serverError = "server.js 不存在"; return
         }
 
+        let currentPort = port
         let task = Process()
         task.executableURL = nodeBin
         task.arguments = ["server.js"]
         task.currentDirectoryURL = URL(fileURLWithPath: serverDir)
+
+        var env = ProcessInfo.processInfo.environment
+        env["PORT"] = String(currentPort)
+        env["VPE_EXTENSION_DIR"] = extensionDest
         if hasBundledRuntime {
             // App 可从只读磁盘映像运行。历史和队列始终留在可写的用户目录。
             let dataDir = support.appendingPathComponent("local-server")
             do { try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true) }
             catch { serverError = error.localizedDescription; return }
-            var env = ProcessInfo.processInfo.environment
-            env["PORT"] = "3000"
             env["VPE_HISTORY_FILE"] = dataDir.appendingPathComponent("publish_history.json").path
             env["VPE_RETRY_FILE"] = dataDir.appendingPathComponent("retry_queue.json").path
-            task.environment = env
         }
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do { try task.run(); process = task; serverError = "" }
-        catch { serverError = "启动失败: \(error.localizedDescription)"; return }
+        task.environment = env
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in self?.checkStatus() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkStatus() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkStatus() }
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        isStopping = false
+
+        let logSession = LaunchLogSession(handle: openLogHandleForLaunch())
+        let readHandle = pipe.fileHandleForReading
+
+        readHandle.readabilityHandler = { reader in
+            let chunk = reader.availableData
+            if chunk.isEmpty {
+                reader.readabilityHandler = nil
+                return
+            }
+            logSession.append(chunk)
+        }
+
+        task.terminationHandler = { [weak self] finished in
+            readHandle.readabilityHandler = nil
+            // 排空管道残留的 stderr/stdout，避免快速 EADDRINUSE 退出时丢失最后一行
+            let remaining = (try? readHandle.readToEnd()) ?? Data()
+            try? readHandle.close()
+            let portConflict = logSession.finishAndClose(remainingData: remaining)
+
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.process === finished {
+                    let wasStopping = self.isStopping
+                    self.process = nil
+                    self.hasManagedProcess = false
+                    self.isRunning = false
+                    self.statusText = "服务未运行"
+                    if !wasStopping && finished.terminationStatus != 0 {
+                        if portConflict {
+                            self.serverError = "端口 \(currentPort) 已被其他程序占用，请更换端口或点击「日志」排查"
+                        } else {
+                            self.serverError = "服务异常退出 (code=\(finished.terminationStatus))，请点击「日志」查看详情"
+                        }
+                    }
+                }
+            }
+        }
+
+        do {
+            try task.run()
+            // 在父进程侧关闭写端，保证子进程退出后读端立刻收到 EOF
+            try? pipe.fileHandleForWriting.close()
+            process = task
+            hasManagedProcess = true
+            serverError = ""
+        } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? pipe.fileHandleForWriting.close()
+            _ = logSession.finishAndClose(remainingData: Data())
+            serverError = "启动失败: \(error.localizedDescription)"
+            return
+        }
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkStatus() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkStatus() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { [weak self] in self?.checkStatus() }
     }
 
     func stopServer() {
@@ -120,10 +262,25 @@ class ServerManager: ObservableObject {
             serverError = "该服务由其他进程启动，请在原处停止"
             return
         }
+        isStopping = true
         process.terminate()
         self.process = nil
+        self.hasManagedProcess = false
         isRunning = false
         statusText = "服务未运行"
+        serverError = ""
+    }
+
+    // MARK: - 日志查看
+
+    func openLogFile() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: logFileURL.path) {
+            NSWorkspace.shared.open(logFileURL)
+        } else {
+            try? fm.createDirectory(at: logDirURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(logDirURL)
+        }
     }
 
     // MARK: - 安装依赖
@@ -169,11 +326,19 @@ class ServerManager: ObservableObject {
 
     // MARK: - 版本号
 
-    func getInstalledVersion() -> String? {
-        let manifest = (extensionDest as NSString).appendingPathComponent("manifest.json")
+    private func readManifestVersion(in dir: String) -> String? {
+        let manifest = (dir as NSString).appendingPathComponent("manifest.json")
         guard let data = FileManager.default.contents(atPath: manifest),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = json["version"] as? String else { return nil }
         return version
+    }
+
+    func getInstalledVersion() -> String? {
+        return readManifestVersion(in: extensionDest)
+    }
+
+    func getBundledVersion() -> String? {
+        return readManifestVersion(in: extSource)
     }
 }

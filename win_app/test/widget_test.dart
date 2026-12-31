@@ -15,6 +15,43 @@ void main() {
     expect(extensionUrl(assets, '3.0.0'), isNull);
   });
 
+  test('版本比对、防降级判定、静默启动参数与端口校验', () {
+    expect(compareVersions('2.12.0', '2.11.2'), 1);
+    expect(compareVersions('v2.12.0', '2.12.0'), 0);
+    expect(compareVersions('2.9.0', '2.10.0'), -1);
+
+    expect(shouldWarnDowngrade('2.12.0', '2.11.0'), isTrue);
+    expect(shouldWarnDowngrade('2.11.0', '2.11.0'), isFalse);
+    expect(shouldWarnDowngrade('2.10.0', '2.11.0'), isFalse);
+    expect(shouldWarnDowngrade('', '2.11.0'), isFalse);
+
+    expect(buildAutoStartCommand(r'C:\App\win_app.exe'), r'"C:\App\win_app.exe" --silent');
+    expect(isSilentLaunch(const ['--silent']), isTrue);
+    expect(isSilentLaunch(const ['--SILENT']), isTrue);
+    expect(isSilentLaunch(const []), isFalse);
+
+    expect(parseValidPort('3000'), 3000);
+    expect(parseValidPort('65535'), 65535);
+    expect(parseValidPort('80'), isNull);
+    expect(parseValidPort('70000'), isNull);
+    expect(parseValidPort('abc'), isNull);
+  });
+
+  test('日志文件达到大小上限时轮转为 .1', () async {
+    final root = await Directory.systemTemp.createTemp('vpe-log-');
+    addTearDown(() => root.delete(recursive: true));
+    final log = File(p.join(root.path, 'server.log'));
+    await log.writeAsBytes(List<int>.filled(64, 65));
+
+    await rotateLogFile(log, maxBytes: 128);
+    expect(log.existsSync(), isTrue);
+    expect(File('${log.path}.1').existsSync(), isFalse);
+
+    await rotateLogFile(log, maxBytes: 32);
+    expect(log.existsSync(), isFalse);
+    expect(File('${log.path}.1').existsSync(), isTrue);
+  });
+
   test('正常安装、错误版本保留原插件、重新安装覆盖旧文件', () async {
     final root = await Directory.systemTemp.createTemp('vpe-test-');
     addTearDown(() => root.delete(recursive: true));

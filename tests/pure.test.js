@@ -181,3 +181,56 @@ test('ensureFutureScheduleTime: 过期/临近时间自动安全顺延', () => {
 
   assert.strictEqual(P.ensureFutureScheduleTime('bad-date', 5, now), null);
 });
+
+test('compareVersions & normalizeServerPort', () => {
+  assert.strictEqual(P.compareVersions('2.12.0', '2.11.2'), 1);
+  assert.strictEqual(P.compareVersions('v2.12.0', '2.12.0'), 0);
+  assert.strictEqual(P.compareVersions('2.9.9', '2.10.0'), -1);
+  assert.strictEqual(P.normalizeServerPort('3000'), 3000);
+  assert.strictEqual(P.normalizeServerPort(8080), 8080);
+  assert.strictEqual(P.normalizeServerPort('0'), 3000);
+  assert.strictEqual(P.normalizeServerPort('70000'), 3000);
+  assert.strictEqual(P.normalizeServerPort('3000abc'), 3000);
+  assert.strictEqual(P.normalizeServerPort('abc', 4000), 4000);
+});
+
+test('assignScheduledTimes: 多视频按平台严格递增不倒挂，每相邻间隔 40~88 分钟', () => {
+  const videos = [{ name: '1.mp4' }, { name: '2.mp4' }, { name: '3.mp4' }, { name: '4.mp4' }];
+  const tasks = P.publishTasks(videos, ['douyin', 'weixin']);
+  // 故意使用先大后小的伪随机序列：旧算法中第 2 条随机 +88、第 3 条随机 +40+40=80 会倒挂！
+  const seq = [0.99, 0.0, 0.0, 0.99, 0.0, 0.0];
+  let idx = 0;
+  const rng = () => seq[idx++ % seq.length];
+
+  const assigned = P.assignScheduledTimes(tasks, {
+    scheduledPublish: true,
+    scheduleTime: '2027-02-01T10:00'
+  }, Date.now(), rng);
+
+  for (const platform of ['douyin', 'weixin']) {
+    const group = assigned.filter(t => t.platform === platform);
+    assert.strictEqual(group.length, 4);
+    assert.strictEqual(group[0].scheduledTime, '2027-02-01 10:00');
+    for (let i = 1; i < group.length; i++) {
+      const prev = P.parseDateTimeStr(group[i - 1].scheduledTime).timestamp;
+      const cur = P.parseDateTimeStr(group[i].scheduledTime).timestamp;
+      const diffMin = (cur - prev) / 60000;
+      assert.ok(diffMin >= 40 && diffMin <= 88, `${platform} 第${i}条间隔应为 40~88 分钟，实际 ${diffMin}`);
+    }
+  }
+
+  // 未开启定时发布：抖音全为 null；视频号首条 null，后续严格递增
+  const now = new Date(2027, 1, 1, 10, 0, 0).getTime();
+  const unscheduled = P.assignScheduledTimes(tasks, { scheduledPublish: false }, now, () => 0.5);
+  assert.ok(unscheduled.filter(t => t.platform === 'douyin').every(t => t.scheduledTime === null));
+  const wxGroup = unscheduled.filter(t => t.platform === 'weixin');
+  assert.strictEqual(wxGroup[0].scheduledTime, null);
+  for (let i = 1; i < wxGroup.length; i++) {
+    assert.ok(wxGroup[i].scheduledTime);
+    if (i > 1) {
+      const prev = P.parseDateTimeStr(wxGroup[i - 1].scheduledTime).timestamp;
+      const cur = P.parseDateTimeStr(wxGroup[i].scheduledTime).timestamp;
+      assert.ok((cur - prev) / 60000 >= 40);
+    }
+  }
+});

@@ -20,6 +20,12 @@
       <span class="version" id="version-text"></span>
     </div>
 
+    <!-- 插件磁盘版本已更新但 Chrome 尚未重载提醒 -->
+    <div id="reload-banner" class="reload-banner hidden">
+      <span id="reload-banner-text">插件已更新，请到扩展页点击刷新生效</span>
+      <button id="reload-copy-btn" type="button">复制地址</button>
+    </div>
+
     <!-- 发布中状态 -->
     <div id="publish-animation" class="publish-animation hidden">
       <div class="anim-timer-box">
@@ -172,7 +178,7 @@
       <div class="row-between" style="margin-top:6px">
         <button id="browse-local" class="browse-local" title="使用插件原有的目录浏览窗口">内置浏览</button>
         <div class="inline-input">
-          <label class="small-label" for="server-port" title="默认 3000">本地服务端口</label>
+          <label class="small-label" for="server-port" title="默认 3000（桌面助手建议使用 1024~65535）">本地服务端口</label>
           <input type="number" id="server-port" min="1" max="65535" value="3000" class="small-input" style="width:70px">
         </div>
       </div>

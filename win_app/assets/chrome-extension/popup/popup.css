@@ -166,6 +166,7 @@ body {
 .queue-item .dot.publishing { background: #FFC107; animation: pulse 1s infinite; }
 .queue-item .dot.skipped { background: var(--text-3); opacity: 0.4; }
 .queue-original { flex-shrink: 0; margin-left: 5px; padding: 2px 5px; border-radius: 5px; font-size: 10px; color: #087246; background: #d6f4dd; }
+.queue-schedule { flex-shrink: 0; margin-left: 5px; padding: 1px 5px; border-radius: 4px; font-size: 10px; color: var(--text-2); background: var(--bg-input); border: 1px solid var(--border); font-variant-numeric: tabular-nums; }
 @media (prefers-color-scheme: dark) {
   .queue-original { color: #84eab6; background: #124632; }
 }
@@ -229,3 +230,16 @@ body {
   border: none; border-radius: 4px; font-size: 10px; cursor: pointer; flex-shrink: 0;
 }
 .retry-banner button:hover { opacity: 0.85; }
+
+/* 磁盘插件已更新但 Chrome 未重载提醒 */
+.reload-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; background: rgba(18, 197, 8, 0.12);
+  border: 1px solid rgba(18, 197, 8, 0.45); border-radius: 6px;
+  font-size: 11px; color: var(--text); line-height: 1.35;
+}
+.reload-banner button {
+  padding: 3px 9px; background: var(--accent); color: var(--accent-text);
+  border: none; border-radius: 4px; font-size: 10px; font-weight: 600; cursor: pointer; flex-shrink: 0;
+}
+.reload-banner button:hover { opacity: 0.85; }

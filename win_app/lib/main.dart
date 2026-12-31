@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:math' show Random;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'extension_install.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -9,14 +10,16 @@ import 'package:path/path.dart' as p;
 import 'package:system_tray/system_tray.dart';
 import 'package:window_manager/window_manager.dart';
 
-void main() async {
+void main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
-  runApp(const VideoPublisherApp());
+  runApp(VideoPublisherApp(silentStart: isSilentLaunch(args)));
 }
 
 class VideoPublisherApp extends StatelessWidget {
-  const VideoPublisherApp({super.key});
+  final bool silentStart;
+  const VideoPublisherApp({super.key, this.silentStart = false});
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -26,18 +29,23 @@ class VideoPublisherApp extends StatelessWidget {
         scaffoldBackgroundColor: const Color(0xFF1E1E1E),
         cardTheme: const CardThemeData(color: Color(0xFF2D2D2D), elevation: 0),
       ),
-      home: const HomePage(),
+      home: HomePage(silentStart: silentStart),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  final bool silentStart;
+  const HomePage({super.key, this.silentStart = false});
+
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> with WindowListener {
+  static const _releasesApiUrl = 'https://api.github.com/repos/cxcboss/video-publish-extension/releases/latest';
+  static const _releasesPageUrl = 'https://github.com/cxcboss/video-publish-extension/releases';
+
   bool serverRunning = false;
   bool serverStarting = false;
   String serverStatus = '检测中...';
@@ -45,10 +53,18 @@ class _HomePageState extends State<HomePage> with WindowListener {
   bool envInstalled = false;
   bool extInstalled = false;
   String extVersion = '';
+  String bundledVersion = '';
   String toast = '';
   bool checkingUpdate = false;
+  double downloadProgress = 0;
   Map<String, dynamic>? updateInfo;
   bool autoStart = true;
+
+  int _serverPort = 3000;
+  final TextEditingController _portController = TextEditingController(text: '3000');
+
+  String? _cachedETag;
+  Map<String, dynamic>? _cachedReleaseJson;
 
   String _appDir = '';
   String get extDest => p.join(_appDir, 'chrome-extension');
@@ -57,12 +73,16 @@ class _HomePageState extends State<HomePage> with WindowListener {
   String get _bundledNode => p.join(_exeDir, 'node.exe');
   bool get _hasRuntime => File(_bundledNode).existsSync();
   String get _dataDir => p.join(_appDir, 'local-server');
+  String get _logDir => p.join(_appDir, 'logs');
+  File get _logFile => File(p.join(_logDir, 'server.log'));
+  File get _configFile => File(p.join(_appDir, 'config.json'));
   String get serverDir => _hasRuntime ? p.join(_assets, 'local-server') : _dataDir;
   Process? _server;
+  IOSink? _logSink;
+  bool _isStoppingServer = false;
   bool _installing = false;
 
   SystemTray? _tray;
-  bool _minimizedToTray = false;
 
   @override
   void initState() {
@@ -73,6 +93,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
 
   @override
   void dispose() {
+    _portController.dispose();
     windowManager.removeListener(this);
     super.dispose();
   }
@@ -81,7 +102,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
   void onWindowClose() async {
     if (serverRunning) {
       await windowManager.hide();
-      _minimizedToTray = true;
     } else {
       await _doQuit();
     }
@@ -91,6 +111,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
     await windowManager.setTitle('视频发布助手');
     final appSupport = await getApplicationSupportDirectory();
     _appDir = p.join(appSupport.path, 'AI视频发布助手');
+    await _loadConfig();
     try {
       await _ensureBundled();
     } catch (e) {
@@ -98,19 +119,64 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     await _initTray();
     _refreshEnv();
-    _checkStatus();
+    await _checkStatus();
     _autoCheckUpdate();
     _loadAutoStart();
 
-    final silentFile = File(p.join(_appDir, '_silent_start'));
-    if (await silentFile.exists()) {
-      await silentFile.delete();
+    // 清理旧版本遗留的一次性 _silent_start 文件，改为持久化的 --silent 命令行参数判断
+    final legacySilentFile = File(p.join(_appDir, '_silent_start'));
+    if (await legacySilentFile.exists()) {
+      try { await legacySilentFile.delete(); } on FileSystemException { /* 忽略残留标记文件清理失败 */ }
+    }
+
+    if (widget.silentStart) {
       if (_tray != null) {
         await windowManager.hide();
-        _minimizedToTray = true;
       }
       if (!serverRunning) _startServer();
     }
+  }
+
+  // ========== 本地配置（端口） ==========
+
+  Future<void> _loadConfig() async {
+    try {
+      if (await _configFile.exists()) {
+        final data = jsonDecode(await _configFile.readAsString());
+        final saved = parseValidPort('${data['serverPort'] ?? ''}');
+        if (saved != null) {
+          _serverPort = saved;
+          _portController.text = '$saved';
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveConfig() async {
+    try {
+      await Directory(_appDir).create(recursive: true);
+      await _configFile.writeAsString(jsonEncode({'serverPort': _serverPort}));
+    } catch (_) {}
+  }
+
+  bool get _canEditPort => !serverRunning && !serverStarting && _server == null;
+
+  Future<void> _applyPort() async {
+    if (!_canEditPort) {
+      _portController.text = '$_serverPort';
+      _showToast('请先停止服务后再修改端口');
+      return;
+    }
+    final parsed = parseValidPort(_portController.text);
+    if (parsed == null) {
+      _portController.text = '$_serverPort';
+      _showToast('端口范围须为 1024~65535');
+      return;
+    }
+    setState(() { _serverPort = parsed; });
+    await _saveConfig();
+    _showToast('端口已保存为 $parsed，请同步修改插件侧边栏端口');
+    await _checkStatus();
   }
 
   // ========== 系统托盘 ==========
@@ -129,7 +195,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
       MenuItemLabel(label: '显示窗口', onClicked: (_) async {
         await windowManager.show();
         await windowManager.focus();
-        _minimizedToTray = false;
       }),
       MenuSeparator(),
       MenuItemLabel(label: '退出', onClicked: (_) async { await _doQuit(); }),
@@ -141,38 +206,51 @@ class _HomePageState extends State<HomePage> with WindowListener {
       if (event == kSystemTrayEventClick) {
         windowManager.show();
         windowManager.focus();
-        _minimizedToTray = false;
       }
     });
   }
 
   Future<void> _doQuit() async {
     if (_server != null) await _stopServer();
+    await _closeLogSink();
     await _tray?.destroy();
     exit(0);
   }
 
-  // ========== 开机启动 ==========
-  static const _regKey = r'Software\Microsoft\Windows\CurrentVersion\Run';
+  // ========== 开机启动（使用持久化 --silent 启动参数） ==========
+  // 注意：Windows reg.exe 强制要求带完整根键前缀 HKCU\
+  static const _regKey = r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
   static const _regName = 'VideoPublisher';
 
   void _loadAutoStart() {
     try {
       final result = Process.runSync('reg', ['query', _regKey, '/v', _regName]);
       autoStart = result.exitCode == 0;
-    } catch (_) { autoStart = true; }
-    setState(() {});
+      if (autoStart) {
+        final output = result.stdout.toString();
+        // 平滑迁移旧版未带 --silent 参数的开机自启项
+        if (!output.toLowerCase().contains('--silent')) {
+          final cmd = buildAutoStartCommand(Platform.resolvedExecutable);
+          Process.runSync('reg', ['add', _regKey, '/v', _regName, '/t', 'REG_SZ', '/d', cmd, '/f']);
+        }
+      }
+    } catch (_) {
+      autoStart = false;
+    }
+    if (mounted) setState(() {});
   }
 
-  void _toggleAutoStart() async {
+  Future<void> _toggleAutoStart() async {
     final exePath = Platform.resolvedExecutable;
-    final silentFile = p.join(_appDir, '_silent_start');
+    ProcessResult result;
     if (autoStart) {
-      await File(silentFile).writeAsString('silent');
-      await Process.run('reg', ['add', _regKey, '/v', _regName, '/t', 'REG_SZ', '/d', '"$exePath"', '/f']);
+      final cmd = buildAutoStartCommand(exePath);
+      result = await Process.run('reg', ['add', _regKey, '/v', _regName, '/t', 'REG_SZ', '/d', cmd, '/f']);
     } else {
-      if (File(silentFile).existsSync()) await File(silentFile).delete();
-      await Process.run('reg', ['delete', _regKey, '/v', _regName, '/f']);
+      result = await Process.run('reg', ['delete', _regKey, '/v', _regName, '/f']);
+    }
+    if (result.exitCode != 0) {
+      _showToast('设置开机自启动失败 (code=${result.exitCode})');
     }
     _loadAutoStart();
   }
@@ -189,35 +267,48 @@ class _HomePageState extends State<HomePage> with WindowListener {
     // 保留直接 flutter build 时通过系统 Node 和 npm 启动的方式。
     if (!_hasRuntime) {
       for (final name in ['server.js', 'package.json', 'desktop.js', 'history.html', 'history.css', 'history.js', 'insights.js']) {
-        final dest = File(p.join(serverDir, name));
-        if (!await dest.exists()) await File(p.join(_assets, 'local-server', name)).copy(dest.path);
+        final target = File(p.join(serverDir, name));
+        if (!await target.exists()) await File(p.join(_assets, 'local-server', name)).copy(target.path);
       }
+    }
+  }
+
+  String _readManifestVersion(String dir) {
+    final file = File(p.join(dir, 'manifest.json'));
+    if (!file.existsSync()) return '';
+    try {
+      final j = jsonDecode(file.readAsStringSync());
+      return (j['version'] as String?) ?? '';
+    } catch (_) {
+      return '';
     }
   }
 
   void _refreshEnv() {
     envInstalled = Directory(p.join(serverDir, 'node_modules')).existsSync();
     extInstalled = File(p.join(extDest, 'manifest.json')).existsSync();
-    extVersion = '';
-    if (extInstalled) {
-      try {
-        final j = jsonDecode(File(p.join(extDest, 'manifest.json')).readAsStringSync());
-        extVersion = j['version'] ?? '';
-      } catch (_) {}
-    }
+    extVersion = extInstalled ? _readManifestVersion(extDest) : '';
+    bundledVersion = _readManifestVersion(p.join(_assets, 'chrome-extension'));
     if (mounted) setState(() {});
   }
 
   Future<void> _checkStatus() async {
+    final port = _serverPort;
     try {
-      final r = await http.get(Uri.parse('http://127.0.0.1:3000/health')).timeout(const Duration(seconds: 2));
+      final r = await http.get(Uri.parse('http://127.0.0.1:$port/health')).timeout(const Duration(seconds: 2));
       if (r.statusCode == 200) {
-        if (mounted) setState(() { serverRunning = true; serverStatus = '服务运行中 (端口 3000)'; serverError = ''; });
+        if (mounted && _serverPort == port) {
+          setState(() { serverRunning = true; serverStatus = '服务运行中 (端口 $port)'; serverError = ''; });
+        }
       } else {
-        if (mounted) setState(() { serverRunning = false; serverStatus = '服务未运行'; });
+        if (mounted && _serverPort == port) {
+          setState(() { serverRunning = false; serverStatus = '服务未运行'; });
+        }
       }
     } catch (_) {
-      if (mounted) setState(() { serverRunning = false; serverStatus = '服务未运行'; });
+      if (mounted && _serverPort == port) {
+        setState(() { serverRunning = false; serverStatus = '服务未运行'; });
+      }
     }
   }
 
@@ -267,6 +358,40 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
   }
 
+  Future<void> _closeLogSink([IOSink? target]) async {
+    final sink = target ?? _logSink;
+    if (sink == null) return;
+    if (identical(_logSink, sink)) _logSink = null;
+    try {
+      await sink.flush();
+      await sink.close();
+    } catch (_) {}
+  }
+
+  Future<IOSink?> _openLogSink(int port) async {
+    await _closeLogSink();
+    try {
+      await Directory(_logDir).create(recursive: true);
+      await rotateLogFile(_logFile);
+      final sink = _logFile.openWrite(mode: FileMode.append, encoding: utf8);
+      sink.writeln('\n=== 启动本地服务 (${DateTime.now().toIso8601String()}, PORT=$port) ===');
+      _logSink = sink;
+      return sink;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _openLogFile() async {
+    if (_appDir.isEmpty) return;
+    await Directory(_logDir).create(recursive: true);
+    if (await _logFile.exists()) {
+      await Process.start('notepad.exe', [_logFile.path], mode: ProcessStartMode.detached);
+    } else {
+      await Process.start('explorer', [_logDir], mode: ProcessStartMode.detached);
+    }
+  }
+
   Future<void> _startServer() async {
     if (serverRunning || serverStarting || _server != null || _appDir.isEmpty) return;
     final nodePath = _findNode();
@@ -274,29 +399,53 @@ class _HomePageState extends State<HomePage> with WindowListener {
     if (!File(p.join(serverDir, 'server.js')).existsSync()) {
       if (mounted) setState(() { serverError = 'server.js 不存在'; }); return;
     }
+    final port = _serverPort;
     if (mounted) setState(() { serverStarting = true; serverError = ''; });
     try {
       _desktopSession = null;
       await _writeSession();
-      final process = await Process.start(nodePath, ['server.js'], workingDirectory: serverDir,
-          environment: _hasRuntime ? {
-            'PORT': '3000',
-            if (_desktopSession != null) 'VPE_WINDOWS_SESSION': _desktopSession!,
-            'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
-            'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
-          } : null);
+      final env = <String, String>{
+        'PORT': '$port',
+        'VPE_EXTENSION_DIR': extDest,
+        if (_hasRuntime && _desktopSession != null) 'VPE_WINDOWS_SESSION': _desktopSession!,
+        if (_hasRuntime) 'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
+        if (_hasRuntime) 'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
+      };
+      final sink = await _openLogSink(port);
+      _isStoppingServer = false;
+      var portConflict = false;
+
+      final process = await Process.start(nodePath, ['server.js'], workingDirectory: serverDir, environment: env);
       _server = process;
-      process.stdout.drain<void>();
-      process.stderr.drain<void>();
-      process.exitCode.then((code) {
+
+      void recordLog(String chunk) {
+        if (chunk.contains('EADDRINUSE')) portConflict = true;
+        try { sink?.write(chunk); } catch (_) {}
+      }
+
+      const safeUtf8 = Utf8Decoder(allowMalformed: true);
+      final stdoutDone = process.stdout.transform(safeUtf8).listen(recordLog, onError: (_) {}).asFuture<void>();
+      final stderrDone = process.stderr.transform(safeUtf8).listen(recordLog, onError: (_) {}).asFuture<void>();
+
+      // 先等进程退出与 stdout/stderr 流全部排空，再关闭本次专属 sink 并判定 EADDRINUSE，避免跨代误关与丢尾日志
+      Future.wait([process.exitCode, stdoutDone, stderrDone]).then((results) async {
+        final code = results[0] as int;
+        await _closeLogSink(sink);
         if (_server != process) return;
         _server = null;
-        if (mounted) setState(() {
-          serverRunning = false;
-          serverStatus = '服务未运行';
-          if (code != 0) serverError = '服务异常退出，请检查端口 3000 和运行环境';
-        });
+        if (mounted) {
+          setState(() {
+            serverRunning = false;
+            serverStatus = '服务未运行';
+            if (!_isStoppingServer && code != 0) {
+              serverError = portConflict
+                  ? '端口 $port 已被其他程序占用，请更换端口或点击「日志」排查'
+                  : '服务异常退出 (code=$code)，请点击「日志」查看详情';
+            }
+          });
+        }
       });
+
       for (var i = 0; i < 15; i++) {
         await Future.delayed(const Duration(seconds: 1));
         if (_server != process) break;
@@ -315,11 +464,13 @@ class _HomePageState extends State<HomePage> with WindowListener {
       _showToast('该服务由其他进程启动，请在原处停止');
       return;
     }
+    _isStoppingServer = true;
     // 只停止本次启动的子进程，避免误杀其他使用相近端口的应用。
     if (process.kill()) {
       await process.exitCode;
       if (mounted) setState(() { serverRunning = false; serverStatus = '服务已停止'; serverError = ''; });
     } else {
+      _isStoppingServer = false;
       await _checkStatus();
     }
   }
@@ -337,6 +488,30 @@ class _HomePageState extends State<HomePage> with WindowListener {
     } catch (e) { _showToast('✗ 安装失败: $e'); }
   }
 
+  Future<void> _requestInstallExtension() async {
+    if (_installing || _appDir.isEmpty) return;
+    _refreshEnv();
+    if (shouldWarnDowngrade(extVersion, bundledVersion)) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('确认覆盖为内置旧版本？'),
+          content: Text('当前已安装插件为 v$extVersion，高于本应用内置版本 v$bundledVersion。\n继续安装将降级覆盖；如需最新版请使用「检测更新」。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('仍要覆盖'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    await _installExtension();
+  }
+
   Future<void> _installExtension() async {
     if (_installing || _appDir.isEmpty) return;
     setState(() { _installing = true; });
@@ -344,40 +519,88 @@ class _HomePageState extends State<HomePage> with WindowListener {
       await installExtension(Directory(p.join(_assets, 'chrome-extension')), Directory(extDest));
       await _writeSession();
       _refreshEnv();
-      _showToast('✓ 插件已安装，请在 Chrome 重新加载');
+      _showToast('✓ 插件已安装 (v$extVersion)，请在 Chrome 点击刷新');
     } catch (e) { _showToast('✗ 安装失败: $e'); }
     finally { if (mounted) setState(() { _installing = false; }); }
   }
 
   void _openExtDir() {
     final dir = Directory(extDest).existsSync() ? extDest : _appDir;
-    Process.run('explorer', [dir]);
+    Process.start('explorer', [dir], mode: ProcessStartMode.detached);
   }
 
-  // ========== 更新 ==========
+  void _openReleasesPage() {
+    Process.start('cmd', ['/c', 'start', '', _releasesPageUrl], mode: ProcessStartMode.detached);
+  }
+
+  Future<void> _showReloadGuideDialog(String version) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('插件已更新至 v$version'),
+        content: const Text(
+          '磁盘上的插件文件已更新完成。Chrome 不会自动重载本地扩展，请按以下步骤生效：\n\n'
+          '1. 在 Chrome 打开 chrome://extensions\n'
+          '2. 找到「视频发布助手」，点击卡片右下角的刷新按钮 ↻',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(const ClipboardData(text: 'chrome://extensions'));
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              _showToast('已复制 chrome://extensions，请在 Chrome 打开并点刷新');
+            },
+            child: const Text('复制 chrome://extensions'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('我知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ========== 更新（ETag 缓存 + 下载进度 + 离线 ZIP 导入） ==========
   Future<void> _autoCheckUpdate({bool manual = false}) async {
     _refreshEnv();
     try {
-      final r = await http.get(Uri.parse('https://api.github.com/repos/cxcboss/video-publish-extension/releases/latest')).timeout(const Duration(seconds: 10));
-      if (r.statusCode != 200) throw Exception('GitHub HTTP ${r.statusCode}');
-      final j = jsonDecode(utf8.decode(r.bodyBytes));
-      final latest = (j['tag_name'] as String).replaceFirst(RegExp(r'^v'), '');
-      final cur = extVersion.split('.').map(int.tryParse).toList();
-      final lat = latest.split('.').map(int.tryParse).toList();
-      bool hasUpdate = false;
-      for (var i = 0; i < 3; i++) {
-        final c = i < cur.length ? (cur[i] ?? 0) : 0;
-        final l = i < lat.length ? (lat[i] ?? 0) : 0;
-        if (l > c) { hasUpdate = true; break; }
-        if (l < c) break;
+      final headers = <String, String>{
+        'User-Agent': 'VideoPublisher-Win',
+        'Accept': 'application/vnd.github+json',
+        if (_cachedETag != null) 'If-None-Match': _cachedETag!,
+      };
+      final r = await http.get(Uri.parse(_releasesApiUrl), headers: headers).timeout(const Duration(seconds: 15));
+
+      Map<String, dynamic> j;
+      if (r.statusCode == 304 && _cachedReleaseJson != null) {
+        j = _cachedReleaseJson!;
+      } else if (r.statusCode == 200) {
+        j = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+        _cachedETag = r.headers['etag'];
+        _cachedReleaseJson = j;
+      } else if (r.statusCode == 403 || r.statusCode == 429) {
+        final remaining = r.headers['x-ratelimit-remaining'];
+        if (remaining == '0' || r.statusCode == 429) {
+          throw Exception('GitHub 接口限流，请稍后重试或点击「导入本地 ZIP」');
+        }
+        throw Exception('GitHub 访问受限 (HTTP ${r.statusCode})');
+      } else {
+        throw Exception('GitHub HTTP ${r.statusCode}');
       }
+
+      final latest = ((j['tag_name'] as String?) ?? '').replaceFirst(RegExp(r'^v'), '');
+      final hasUpdate = compareVersions(latest, extVersion) > 0;
       if (!mounted) return;
       if (hasUpdate) {
         final url = extensionUrl(j['assets'] as List? ?? [], latest);
         if (url == null || Uri.tryParse(url)?.scheme != 'https') throw Exception('新版本缺少对应的插件 ZIP');
-        setState(() { updateInfo = {'installed': extVersion, 'latest': latest, 'changelog': j['body'] ?? '', 'zipUrl': url}; });
+        setState(() {
+          updateInfo = {'installed': extVersion, 'latest': latest, 'changelog': j['body'] ?? '', 'zipUrl': url};
+        });
       } else if (manual) {
-        _showToast('已是最新版本');
+        _showToast('已是最新版本 (v$extVersion)');
       }
     } catch (e) {
       if (manual && mounted) _showToast('检测更新失败: $e');
@@ -390,35 +613,116 @@ class _HomePageState extends State<HomePage> with WindowListener {
     if (mounted) setState(() { checkingUpdate = false; });
   }
 
-  Future<void> _doUpdate() async {
-    final info = updateInfo;
-    if (info == null || _installing) return;
-    setState(() { _installing = true; info['updating'] = true; });
-    Directory? temp;
+  Future<String> _extractAndInstallZip(String zipPath, {String? expectedVersion}) async {
+    final temp = await Directory.systemTemp.createTemp('vpe-extract-');
     try {
-      temp = await Directory.systemTemp.createTemp('vpe-update-');
-      final zip = p.join(temp.path, 'extension.zip');
       final extracted = p.join(temp.path, 'extracted');
-      _showToast('正在下载更新...');
-      final r = await http.get(Uri.parse(info['zipUrl'])).timeout(const Duration(seconds: 120));
-      if (r.statusCode != 200) throw Exception('下载失败 (HTTP ${r.statusCode})');
-      await File(zip).writeAsBytes(r.bodyBytes);
       final result = await Process.run('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-Command',
         r'Expand-Archive -LiteralPath $env:VPE_ZIP -DestinationPath $env:VPE_DEST -ErrorAction Stop'
-      ], environment: {'VPE_ZIP': zip, 'VPE_DEST': extracted});
-      if (result.exitCode != 0) throw Exception('解压失败');
+      ], environment: {'VPE_ZIP': zipPath, 'VPE_DEST': extracted});
+      if (result.exitCode != 0) throw Exception('解压失败，请确认压缩包完整');
       final source = _findManifestDir(extracted);
-      if (source == null) throw Exception('ZIP 中未找到插件文件');
-      await installExtension(Directory(source), Directory(extDest), version: info['latest']);
+      if (source == null) throw Exception('ZIP 中未找到有效的 manifest.json 插件文件');
+      final installed = await installExtension(Directory(source), Directory(extDest), version: expectedVersion);
       await _writeSession();
       _refreshEnv();
-      setState(() { updateInfo = null; });
-      _showToast('✓ 更新完成 (v$extVersion)，请在 Chrome 重新加载');
-    } catch (e) { _showToast('✗ 更新失败: $e'); }
-    finally {
+      return installed;
+    } finally {
+      try { await temp.delete(recursive: true); } on FileSystemException { /* 忽略临时目录清理失败 */ }
+    }
+  }
+
+  Future<void> _doUpdate() async {
+    final info = updateInfo;
+    if (info == null || _installing) return;
+    setState(() { _installing = true; info['updating'] = true; downloadProgress = 0; });
+    Directory? temp;
+    final client = http.Client();
+    try {
+      temp = await Directory.systemTemp.createTemp('vpe-update-');
+      final zip = p.join(temp.path, 'extension.zip');
+      final request = http.Request('GET', Uri.parse(info['zipUrl']));
+      request.headers['User-Agent'] = 'VideoPublisher-Win';
+      final response = await client.send(request).timeout(const Duration(seconds: 120));
+      if (response.statusCode != 200) throw Exception('下载失败 (HTTP ${response.statusCode})');
+
+      final total = response.contentLength ?? 0;
+      var received = 0;
+      var lastPct = -1;
+      final sink = File(zip).openWrite();
+      try {
+        await for (final chunk in response.stream) {
+          sink.add(chunk);
+          received += chunk.length;
+          if (total > 0) {
+            final pct = ((received * 100) / total).floor();
+            if (pct != lastPct && mounted) {
+              lastPct = pct;
+              setState(() { downloadProgress = (received / total).clamp(0.0, 1.0); });
+            }
+          }
+        }
+      } finally {
+        await sink.flush();
+        await sink.close();
+      }
+      if (mounted) setState(() { downloadProgress = 1.0; });
+
+      final installed = await _extractAndInstallZip(zip, expectedVersion: info['latest']);
+      if (mounted) setState(() { updateInfo = null; });
+      await _showReloadGuideDialog(installed);
+    } catch (e) {
+      _showToast('✗ 更新失败: $e');
+    } finally {
+      client.close();
       if (mounted) setState(() { _installing = false; info['updating'] = false; });
-      try { await temp?.delete(recursive: true); } on FileSystemException { /* 系统临时目录 */ }
+      try { await temp?.delete(recursive: true); } on FileSystemException { /* 忽略临时目录清理失败 */ }
+    }
+  }
+
+  Future<void> _importLocalZip() async {
+    if (_installing || _appDir.isEmpty) return;
+    try {
+      final pick = await Process.run(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
+          '-STA',
+          '-Command',
+          r'''
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '选择插件压缩包 (chrome-extension-vX.Y.Z.zip)'
+$dlg.Filter = 'ZIP 压缩包 (*.zip)|*.zip'
+if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  Write-Output $dlg.FileName
+}
+$owner.Dispose()
+'''
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
+      final zipPath = pick.stdout.toString().trim();
+      if (zipPath.isEmpty) return;
+      if (!File(zipPath).existsSync()) {
+        _showToast('✗ 无法读取选中的压缩包路径');
+        return;
+      }
+      setState(() { _installing = true; });
+      final installed = await _extractAndInstallZip(zipPath);
+      if (mounted) setState(() { updateInfo = null; });
+      await _showReloadGuideDialog(installed);
+    } catch (e) {
+      _showToast('✗ 导入失败: $e');
+    } finally {
+      if (mounted) setState(() { _installing = false; });
     }
   }
 
@@ -426,15 +730,20 @@ class _HomePageState extends State<HomePage> with WindowListener {
     if (File(p.join(rootPath, 'manifest.json')).existsSync()) return rootPath;
     try {
       for (final entity in Directory(rootPath).listSync()) {
-        if (entity is Directory && File(p.join(entity.path, 'manifest.json')).existsSync()) return entity.path;
+        if (entity is Directory) {
+          if (File(p.join(entity.path, 'manifest.json')).existsSync()) return entity.path;
+          final nested = p.join(entity.path, 'chrome-extension');
+          if (File(p.join(nested, 'manifest.json')).existsSync()) return nested;
+        }
       }
     } catch (_) {}
     return null;
   }
 
   void _showToast(String msg) {
+    if (!mounted) return;
     setState(() { toast = msg; });
-    Future.delayed(const Duration(seconds: 3), () { if (mounted) setState(() { toast = ''; }); });
+    Future.delayed(const Duration(seconds: 3), () { if (mounted && toast == msg) setState(() { toast = ''; }); });
   }
 
   @override
@@ -461,6 +770,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
                     const SizedBox(width: 8),
                     Text(serverStatus, style: const TextStyle(fontSize: 13)),
                     const Spacer(),
+                    TextButton(onPressed: _openLogFile, child: const Text('日志', style: TextStyle(fontSize: 12))),
                     TextButton(onPressed: _checkStatus, child: const Text('刷新', style: TextStyle(fontSize: 12))),
                   ]),
                   if (serverError.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(serverError, style: const TextStyle(fontSize: 11, color: Colors.red))),
@@ -493,7 +803,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
                   ]),
                   const SizedBox(height: 8),
                   SizedBox(width: double.infinity, child: FilledButton(
-                    onPressed: _installing ? null : _installExtension,
+                    onPressed: _installing ? null : _requestInstallExtension,
                     child: Text(extInstalled ? '重新安装插件' : '安装插件'),
                   )),
                   const SizedBox(height: 8),
@@ -508,18 +818,40 @@ class _HomePageState extends State<HomePage> with WindowListener {
                 _card(child: Row(children: [
                   const Icon(Icons.settings, size: 14, color: Colors.grey),
                   const SizedBox(width: 6),
-                  const Text('开机自启动', style: TextStyle(fontSize: 13)),
+                  const Text('开机自启动（静默托盘）', style: TextStyle(fontSize: 13)),
                   const Spacer(),
                   Switch(value: autoStart, onChanged: (v) { autoStart = v; _toggleAutoStart(); }),
                 ])),
 
-                const SizedBox(height: 8),
-                const Center(child: Text('本地服务端口: 3000', style: TextStyle(fontSize: 11, color: Colors.grey))),
+                _card(child: Row(children: [
+                  const Icon(Icons.lan_outlined, size: 14, color: Colors.grey),
+                  const SizedBox(width: 6),
+                  Text(_canEditPort ? '本地服务端口' : '端口（停服后可改）', style: const TextStyle(fontSize: 13)),
+                  const Spacer(),
+                  SizedBox(
+                    width: 76,
+                    height: 32,
+                    child: TextField(
+                      controller: _portController,
+                      enabled: _canEditPort,
+                      keyboardType: TextInputType.number,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 12),
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(onPressed: _canEditPort ? _applyPort : null, child: const Text('应用')),
+                ])),
               ],
             ),
           ),
           if (toast.isNotEmpty) Positioned(bottom: 16, left: 16, right: 16,
-            child: Material(color: Colors.white12, borderRadius: BorderRadius.circular(8),
+            child: Material(color: Colors.black87, borderRadius: BorderRadius.circular(8),
               child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8), child: Text(toast, style: const TextStyle(fontSize: 12))))),
         ],
       ),
@@ -535,7 +867,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
           decoration: BoxDecoration(color: Colors.white10, borderRadius: BorderRadius.circular(4)),
           child: SingleChildScrollView(child: Text(updateInfo!['changelog'] ?? '', style: const TextStyle(fontSize: 11, color: Colors.grey)))),
         const SizedBox(height: 8),
-        if (updateInfo!['updating'] == true) const LinearProgressIndicator()
+        if (updateInfo!['updating'] == true)
+          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            LinearProgressIndicator(value: downloadProgress > 0 ? downloadProgress : null),
+            const SizedBox(height: 4),
+            Text('正在下载并校验插件... ${(downloadProgress * 100).round()}%', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+          ])
         else Row(children: [
           FilledButton(onPressed: _doUpdate, child: const Text('更新插件')),
           const SizedBox(width: 8),
@@ -547,6 +884,10 @@ class _HomePageState extends State<HomePage> with WindowListener {
       if (checkingUpdate) const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
       if (checkingUpdate) const SizedBox(width: 8),
       if (!checkingUpdate) OutlinedButton(onPressed: _checkUpdate, child: const Text('检测更新')),
+      const SizedBox(width: 8),
+      OutlinedButton(onPressed: _installing ? null : _importLocalZip, child: const Text('导入本地 ZIP')),
+      const Spacer(),
+      TextButton(onPressed: _openReleasesPage, child: const Text('发布页', style: TextStyle(fontSize: 12))),
     ]);
   }
 

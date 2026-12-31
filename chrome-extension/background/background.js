@@ -8,6 +8,8 @@ const PERSIST_KEY = '_vpe_publish_state';
 const LAST_QUEUE_KEY = '_vpe_last_queue';
 const SKIP_KEY = '_vpe_skip_names';
 const ABORT_KEY = '_vpe_abort';
+const EXT_VERSION = chrome.runtime?.getManifest?.()?.version || 'dev';
+const BG_LOG = `[视频发布助手 v${EXT_VERSION}][BG]`;
 
 let publishState = {
   isPublishing: false, videos: [], settings: {}, videoPath: '',
@@ -149,7 +151,7 @@ async function markLastQueueFinished() {
 async function serverBaseUrl() {
   try {
     const d = await chrome.storage.local.get('serverPort');
-    const port = parseInt(d.serverPort, 10) || 3000;
+    const port = VPEPure.normalizeServerPort(d.serverPort, 3000);
     return `http://localhost:${port}`;
   } catch (_) { return 'http://localhost:3000'; }
 }
@@ -157,12 +159,12 @@ async function serverBaseUrl() {
 // 凭据只在服务工作线程中读取，不进入发布记录、会话存储、页面 URL 或内容脚本。
 async function desktopRequest(action, run) {
   try {
-    if (!chrome.runtime.getPlatformInfo || (await chrome.runtime.getPlatformInfo()).os !== 'win' ||
-        await serverBaseUrl() !== 'http://localhost:3000') return null;
+    if (!chrome.runtime.getPlatformInfo || (await chrome.runtime.getPlatformInfo()).os !== 'win') return null;
+    const base = await serverBaseUrl();
     const file = await fetch(chrome.runtime.getURL('desktop-session.json'), { cache: 'no-store' });
     const { token } = await file.json();
     if (!token) return null;
-    const response = await fetch('http://localhost:3000/api/desktop/session', {
+    const response = await fetch(`${base}/api/desktop/session`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, token, batchId: run?.batchId, count: run?.videos.length })
@@ -176,24 +178,17 @@ async function desktopRequest(action, run) {
 async function attachDebugger(tabId) {
   const run = publishState;
   if (debuggerTargets.has(tabId)) return true;
+  // 仅视频号定时发布需要 CDP 拦截 post_create 兜底改写 effectiveTime；抖音绝不挂载
+  if (publishState.platform !== 'weixin') return false;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
     if (!isCurrent(run, tabId)) {
       await chrome.debugger.detach({ tabId }).catch(() => {});
       return false;
     }
-    if (publishState.platform === 'weixin') {
-      await chrome.debugger.sendCommand({ tabId }, 'Fetch.enable', {
-        patterns: [{ urlPattern: '*channels.weixin.qq.com*/post_create*', requestStage: 'Request' }]
-      });
-    } else if (publishState.platform === 'douyin') {
-      await chrome.debugger.sendCommand({ tabId }, 'Fetch.enable', {
-        patterns: [
-          { urlPattern: '*creator.douyin.com*/upload*', requestStage: 'Request' },
-          { urlPattern: '*creator.douyin.com*/api*', requestStage: 'Request' }
-        ]
-      });
-    }
+    await chrome.debugger.sendCommand({ tabId }, 'Fetch.enable', {
+      patterns: [{ urlPattern: '*channels.weixin.qq.com*/post_create*', requestStage: 'Request' }]
+    });
     if (!isCurrent(run, tabId)) {
       await chrome.debugger.detach({ tabId }).catch(() => {});
       return false;
@@ -252,7 +247,7 @@ function startPublishTimeout(overrideMs) {
   const timeoutMs = overrideMs || getTimeoutMs();
   publishState.timeoutDeadline = Date.now() + timeoutMs;
   try { chrome.alarms.create(TIMEOUT_ALARM, { when: publishState.timeoutDeadline }); } catch (_) {}
-  console.log(`[BG] 启动阶段定时器: ${timeoutMs}ms (stage=${publishState.stage}, autoRetry=${publishState.settings.autoRetry})`);
+  console.log(`${BG_LOG} 启动阶段定时器: ${timeoutMs}ms (stage=${publishState.stage}, autoRetry=${publishState.settings.autoRetry})`);
   persistState();
 }
 
@@ -279,11 +274,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === TIMEOUT_ALARM) {
     if (!publishState.timeoutDeadline || alarm.scheduledTime < publishState.timeoutDeadline) return;
     publishState.timeoutDeadline = null;
-    handlePublishTimeout().catch(e => console.error('[BG] 超时处理异常:', e));
+    handlePublishTimeout().catch(e => console.error(`${BG_LOG} 超时处理异常:`, e));
   } else if (alarm.name === NEXT_ALARM) {
     if (!publishState.nextVideoDeadline || alarm.scheduledTime < publishState.nextVideoDeadline) return;
     publishState.nextVideoDeadline = null;
-    if (publishState.isPublishing) publishNextVideo().catch(e => console.error('[BG] 下一视频推进异常:', e));
+    if (publishState.isPublishing) publishNextVideo().catch(e => console.error(`${BG_LOG} 下一视频推进异常:`, e));
   }
 });
 
@@ -344,7 +339,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     case 'ping': sendResponse({ ready: true, state: publishState }); break;
     case 'getScheduledTime': {
-      const scheduledTime = calculateScheduledTime(message.videoIndex, message.firstVideoScheduled);
+      // 优先使用队列初始化时按平台严格递增预排好的确定性时间，保证不倒挂且单条重试不漂移
+      const curVideo = publishState.videos[publishState.currentIndex];
+      const preset = curVideo?.scheduledTime;
+      const matchesCurrent = sender.tab && isCurrent(publishState, sender.tab.id) &&
+        typeof preset === 'string' && preset.length > 0 &&
+        (message.videoIndex === undefined ||
+         message.videoIndex === (curVideo.platformIndex ?? publishState.currentIndex) ||
+         message.videoIndex === publishState.currentIndex);
+      const scheduledTime = matchesCurrent
+        ? preset
+        : calculateScheduledTime(message.videoIndex, message.firstVideoScheduled);
       if (sender.tab && isCurrent(publishState, sender.tab.id)) publishState.taskScheduledTime = scheduledTime;
       sendResponse({ scheduledTime });
       break;
@@ -387,7 +392,7 @@ async function handleStageUpdate(message) {
   if ((publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) &&
       !STAGE_CLICKED_OR_AFTER.includes(stage)) return;
   publishState.stage = stage;
-  console.log('[BG] 阶段:', stage, '视频', publishState.currentIndex);
+  console.log(BG_LOG, '阶段:', stage, '视频', publishState.currentIndex);
 
   if (stage === 'uploading' && message.videoSize) {
     // 上传阶段超时按视频大小自适应：每 10MB 额外 5s，上限 30 分钟
@@ -478,15 +483,22 @@ async function handleStartPublishFlow(message) {
   if (message.settings.scheduledPublish && message.settings.scheduleTime) {
     t = message.settings.scheduleTime.replace('T', ' ');
   }
+  const hasPresetSchedule = message.videos.some(v => Object.prototype.hasOwnProperty.call(v, 'scheduledTime'));
+  const normalizedVideos = hasPresetSchedule
+    ? message.videos.map(v => ({ ...v, platform: v.platform || message.platform }))
+    : VPEPure.assignScheduledTimes(
+        message.videos.map(v => ({ ...v, platform: v.platform || message.platform })),
+        message.settings
+      );
   publishState = {
-    isPublishing: true, videos: message.videos, settings: message.settings,
+    isPublishing: true, videos: normalizedVideos, settings: message.settings,
     batchId: crypto.randomUUID(),
     videoPath: message.videoPath, currentIndex: 0, targetTabId: null,
-    platform: message.videos[0].platform || message.platform, commandSent: false, scheduledTime: t,
+    platform: normalizedVideos[0].platform || message.platform, commandSent: false, scheduledTime: t,
     _originalScheduledTime: t,  // 保存原始定时时间，不被覆盖
     expectedTimestamp: null, debuggerAttached: false, publishRecords: [],
     retryCounts: {}, timeoutTimer: null, nextVideoTimer: null,
-    totalVideos: message.videos.length,
+    totalVideos: normalizedVideos.length,
     // 重试重构：阶段机初始状态
     stage: 'idle', clickedPublish: false, verifyWaited: false,
     timeoutDeadline: null, nextVideoDeadline: null, publishStartTime: Date.now(),
@@ -507,13 +519,13 @@ async function handleStartPublishFlow(message) {
   if (!isCurrent(run)) return;
   await persistState();
   if (!isCurrent(run)) return;
-  console.log('[BG] 开始发布，共', message.videos.length, '个');
+  console.log(BG_LOG, '开始发布，共', normalizedVideos.length, '个');
   try {
     await publishNextVideo();
   } catch (e) {
     if (!isCurrent(run)) return;
     // #20: 流程启动/推进异常时清理状态，避免 isPublishing 永久卡死
-    console.error('[BG] 发布流程异常终止:', e);
+    console.error(BG_LOG, '发布流程异常终止:', e);
     publishState.isPublishing = false;
     _doneLock = false;
     _finishCalled = false;
@@ -546,7 +558,7 @@ async function publishNextVideo() {
   while (publishState.currentIndex < publishState.videos.length &&
          skipNames.has(VPEPure.taskKey(publishState.videos[publishState.currentIndex]))) {
     const skipped = publishState.videos[publishState.currentIndex];
-    console.log('[BG] 跳过:', skipped.name, 'index:', publishState.currentIndex);
+    console.log(BG_LOG, '跳过:', skipped.name, 'index:', publishState.currentIndex);
     updateLastQueueStatus(skipped, 'skipped');
     // 通知 popup 该视频被跳过
     sendProgress(`跳过: ${skipped.name}`, 'skipped', publishState.currentIndex, publishState.videos.length);
@@ -569,7 +581,7 @@ async function publishNextVideo() {
   run.clickedPublish = run.verifyWaited = false;
   run.expectedTimestamp = null;
   run.taskScheduledTime = null;
-  console.log('[BG] 发布:', publishState.currentIndex, video.name);
+  console.log(BG_LOG, '发布:', publishState.currentIndex, video.name);
   sendProgress(`发布中: ${video.name}`, 'publishing', publishState.currentIndex, publishState.videos.length);
 
   clearPublishTimeout();
@@ -611,8 +623,12 @@ async function publishNextVideo() {
 }
 
 function needsDebugger(run) {
-  const count = run.videos[run.currentIndex]?.platformTotal ?? run.videos.length;
-  return run.platform === 'douyin' || run.settings.scheduledPublish || count > 1;
+  // 仅视频号且当前视频确需定时发布时才附加调试器，避免无意义拦截抖音分片上传或视频号立即发布首条
+  if (run.platform !== 'weixin') return false;
+  const video = run.videos[run.currentIndex];
+  const count = video?.platformTotal ?? run.videos.length;
+  const pos = video?.platformIndex ?? run.currentIndex;
+  return !!(run.settings.scheduledPublish || (count > 1 && pos >= 1));
 }
 
 // ========== 超时重试（重试重构：按阶段分流） ==========
@@ -668,7 +684,7 @@ async function handlePublishTimeout() {
 async function finishAllPublish() {
   if (_finishCalled) return;
   _finishCalled = true;
-  console.log('[BG] 全部完成');
+  console.log(BG_LOG, '全部完成');
   publishState.isPublishing = false;
   clearSkipNames();
   clearAbortFlag();
@@ -735,7 +751,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 async function handlePublishCompleted(message) {
   if (!publishState.isPublishing || _doneLock) return;
   if (message.videoIndex !== undefined && message.videoIndex !== publishState.currentIndex) {
-    console.log('[BG] 忽略过期发布完成信号:', message.videoIndex, '当前:', publishState.currentIndex);
+    console.log(BG_LOG, '忽略过期发布完成信号:', message.videoIndex, '当前:', publishState.currentIndex);
     return;
   }
   _doneLock = true;
@@ -778,7 +794,8 @@ async function handlePublishCompleted(message) {
     videoName, videoPath: message.videoPath || publishState.videoPath || '',
     platform: publishState.platform, publishTime: new Date().toISOString(),
     status, submitted, error: status === 'success' ? '' : (message.error || '发布失败'),
-    scheduled: message.scheduled || false, scheduledTime: message.scheduled ? run.taskScheduledTime || run.scheduledTime : null
+    scheduled: message.scheduled || false,
+    scheduledTime: message.scheduled ? (run.taskScheduledTime || run.videos[idx]?.scheduledTime || run.scheduledTime) : null
   });
   updateLastQueueStatus(run.videos[idx], submitted && status === 'failed' ? 'submitted' : status);
   run.submittingFrame = null;
@@ -791,12 +808,12 @@ async function handlePublishCompleted(message) {
     const old = publishState.targetTabId; publishState.targetTabId = null;
     if (old) {
       run.closingTabId = old;
-      sleep(3000).then(() => {
+      sleep(2000).then(() => {
         if (!run.stopped && run.closingTabId === old) chrome.tabs.remove(old).catch(() => {});
         run.closingTabId = null;
       });
     }
-    scheduleNextVideo(8000);
+    scheduleNextVideo(4000);
     await persistState();
   } else { await finishAllPublish(); }
 }
@@ -829,7 +846,7 @@ async function sendPublishCommand(tabId) {
   }
   if (!isCurrent(run, tabId) || run.commandSent || _doneLock) return;
   if (!best || max < 10) {
-    console.log('[BG] 内容脚本未就绪，等待超时重试...');
+    console.log(BG_LOG, '内容脚本未就绪，等待超时重试...');
     publishState.commandSent = false;
     return;
   }
@@ -843,7 +860,7 @@ async function sendPublishCommand(tabId) {
     });
     // 内容脚本明确报错（如找不到上传入口）→ 立即处理失败（含自动重试），不用等超时
     if (r && r.success === false && isCurrent(run, tabId) && run.submittingFrame == null && publishState.currentIndex === videoIndexForCommand) {
-      console.error('[BG] 内容脚本发布失败:', r.error);
+      console.error(BG_LOG, '内容脚本发布失败:', r.error);
       await handlePublishCompleted({
         videoName: video.name, videoPath: publishState.videoPath || '',
         videoIndex: publishState.currentIndex, status: 'failed', error: r.error || '内容脚本执行失败',
@@ -852,7 +869,7 @@ async function sendPublishCommand(tabId) {
     }
   } catch (e) {
     if (!isCurrent(run, tabId)) return;
-    console.error('[BG] 发送发布命令失败:', e.message, '等待超时重试...');
+    console.error(BG_LOG, '发送发布命令失败:', e.message, '等待超时重试...');
     // 页面跳转也会关闭消息通道。等待超时判定，避免再次发送同一条命令。
   }
 }
@@ -964,10 +981,10 @@ const restoreReady = (async function restorePublishState() {
       }
     }
 
-    console.log('[BG] 已从会话恢复发布状态 (index=', publishState.currentIndex, ', stage=', publishState.stage, ')');
+    console.log(BG_LOG, '已从会话恢复发布状态 (index=', publishState.currentIndex, ', stage=', publishState.stage, ')');
   } catch (e) {
-    console.error('[BG] 恢复发布状态失败:', e);
+    console.error(BG_LOG, '恢复发布状态失败:', e);
   }
 })();
 
-console.log('[BG] Service Worker started');
+console.log(BG_LOG, 'Service Worker started');

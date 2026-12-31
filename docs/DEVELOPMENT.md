@@ -124,7 +124,26 @@ MV3 Service Worker 无事件 30 秒后可能被回收，内存态全部丢失。
    - **提交生效**：无「确定」按钮，必须**先关闭内层时间面板**触发 `picker-hide` → `handleTimeSelect` 才会提交到 `postStore.effectiveTime`，最后关外层日期面板并校验 `input.value` 且无 `.pub-time-err-tip`。
    - **双保险兜底**：上传耗时可能令预设时间过期，先通过 `VPEPure.ensureFutureScheduleTime` 校准；同时 `background.js` 持久化 `expectedTimestamp` 并在 `post_create` 请求阶段兜底改写 `effectiveTime`，不定时/切换视频时显式清空防止残留。
 6. **等待策略与后台兼容原则**
-   - 禁止新增无条件长 `delay(2000)` / `delay(3000)`；统一使用 `this.waitFor(predicate, { timeout, interval })`（底层复用支持隐藏标签页委托后台 `waitForStep` 的 `this.delay`）+ 明确终态校验 + `this.withRetry` 安全重试。
+   - 禁止新增无条件长 `delay(2000)` / `delay(3000)`；统一使用 `this.waitFor(predicate, { timeout, interval })`（底层复用支持隐藏标签页委托后台 `waitForStep` 的 `this.delay`，并带 `maxAttempts` 防同步 mock 忙等）+ 明确终态校验 + `this.withRetry` 安全重试。
+
+## v2.12.0 架构加固与跨端约定
+
+1. **队列确定性定时预排程（`VPEPure.assignScheduledTimes`）**
+   - 多视频定时发布不得在单条执行时独立随机累加，必须由 `assignScheduledTimes` 在队列创建阶段按平台顺序累加生成严格递增的 `scheduledTime` 并存入 `publishState.videos` 与 `storage.session`；`background.js` 处理 `getScheduledTime` 时优先返回当前任务的预分配值，确保单条重试时间不漂移。
+2. **抖音页面脚本（`content/douyin.js`）约束**
+   - 抖音任务禁止挂载 `chrome.debugger`（无拦截需求且会拖慢分片上传、触发调试黄条）。
+   - Chrome Content Script 运行在 Isolated World，无法访问主页面的 `__reactFiber$`，React 元素点击统一使用完整 `PointerEvent` + `MouseEvent` 序列；React 受控输入框（星图搜索、定时日期）统一通过原生 `HTMLInputElement.prototype.value` setter 一次性赋值并仅触发 1 次 `input` 避免搜索竞态。
+   - 定时发布必须经 `VPEPure.ensureFutureScheduleTime` 校准过期时间，兜底严禁使用 UTC `toISOString()`，必须使用本地时区 `VPEPure.formatDateTime`。
+3. **版本重载感知与日志规范**
+   - 桌面 APP 启动 `node server.js` 时统一注入 `PORT` 与 `VPE_EXTENSION_DIR`，`/health` 返回 `diskExtensionVersion` 与 `port`；侧边栏 `popup.js` 对比 `chrome.runtime.getManifest().version` 与磁盘版本不一致时顶部常驻提醒用户刷新。
+   - `background.js`、`weixin.js`、`douyin.js` 日志前缀均动态包含当前插件版本号；大视频（`>= 500MB`）打印体积告警并在注入 `DataTransfer` 后及时释放局部引用。
+4. **本地服务原子落盘与跨平台目录浏览**
+   - `publish_history.json` / `retry_queue.json` 写盘必须经 `atomicWriteFile`（写 `.tmp` 后 `rename`，兼容 Windows 锁重试），损坏文件加载前自动备份为 `.corrupt.<timestamp>.bak`。
+   - `/api/videos` 单文件 `statSync` 必须独立 `try/catch`；`/api/directories` 默认回退 `os.homedir()`，Windows 下支持 `__DRIVES__` 多盘符根视图。
+5. **桌面 APP 统一约束（Mac & Windows）**
+   - 双端均将本地服务 `stdout`/`stderr` 持久化写入用户目录 `logs/server.log`（超过 `5MB` 自动轮转为 `.1`），识别 `EADDRINUSE` 端口占用并提供「日志」快捷查看。
+   - 「重新安装插件」必须先用 `shouldWarnDowngrade(installed, bundled)` 防止把在线更新的新版静默降级回内置旧版；更新/离线导入 ZIP 完成后必须弹出刷新引导对话框。
+   - Windows 开机自启注册表值固定为 `"$exePath" --silent`，禁止使用一次性临时标记文件。
 
 ## 本地开发
 

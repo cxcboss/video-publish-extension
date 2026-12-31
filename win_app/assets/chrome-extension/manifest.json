@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "视频发布助手",
-  "version": "2.11.2",
+  "version": "2.12.0",
   "description": "支持抖音和视频号的批量发布、定时发布和自定义话题。",
   "permissions": [
     "storage",
@@ -13,8 +13,8 @@
   "host_permissions": [
     "https://creator.douyin.com/*",
     "https://channels.weixin.qq.com/*",
-    "http://localhost:3000/*",
-    "http://127.0.0.1:3000/*"
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "action": {
     "default_icon": {

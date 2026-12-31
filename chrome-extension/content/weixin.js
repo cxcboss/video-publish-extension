@@ -32,6 +32,14 @@ class WeixinPublisher {
   }
 
   /**
+   * 统一日志前缀（含插件版本号，方便与同类扩展区分排查）
+   */
+  logPrefix() {
+    const ver = (typeof chrome !== 'undefined' && chrome.runtime?.getManifest?.()?.version) || '';
+    return ver ? `[视频号发布助手 v${ver}]` : '[视频号发布助手]';
+  }
+
+  /**
    * 获取视频号微前端 wujie-app 的 ShadowRoot
    */
   getWujieShadow() {
@@ -60,22 +68,26 @@ class WeixinPublisher {
 
   /**
    * 条件轮询等待（快网毫秒级通过，弱网耐心等待至超时，并随时响应中止信号；
-   * 支持同步或异步 predicate，底层复用支持后台防节流的 this.delay）
+   * 支持同步或异步 predicate，底层复用支持后台防节流的 this.delay；
+   * 附带 maxAttempts 上限防止同步 mock delay 时忙等）
    */
-  async waitFor(predicate, { timeout = 5000, interval = 100, label = '' } = {}) {
+  async waitFor(predicate, { timeout = 5000, interval = 100, maxAttempts = null, label = '' } = {}) {
     const deadline = Date.now() + timeout;
-    while (Date.now() <= deadline) {
+    const limit = maxAttempts ?? (Math.ceil(timeout / Math.max(interval, 1)) + 5);
+    let attempts = 0;
+    while (Date.now() <= deadline && attempts < limit) {
       if (this.aborted) return null;
+      attempts++;
       try {
         const res = await predicate();
         if (res) return res;
       } catch (e) {
-        console.debug(`[视频号发布助手] waitFor(${label}) 异常:`, e.message);
+        console.debug(`${this.logPrefix()} waitFor(${label}) 异常:`, e.message);
       }
-      if (Date.now() >= deadline) break;
+      if (Date.now() >= deadline || attempts >= limit) break;
       await this.delay(interval);
     }
-    if (label) console.log(`[视频号发布助手] 等待超时 (${timeout}ms): ${label}`);
+    if (label) console.log(`${this.logPrefix()} 等待超时 (${timeout}ms): ${label}`);
     return null;
   }
 
@@ -89,10 +101,10 @@ class WeixinPublisher {
         const ok = await fn(attempt);
         if (ok) return true;
       } catch (e) {
-        console.warn(`[视频号发布助手] ${label} 第${attempt}次异常:`, e.message);
+        console.warn(`${this.logPrefix()} ${label} 第${attempt}次异常:`, e.message);
       }
       if (attempt < attempts && !this.aborted) {
-        console.log(`[视频号发布助手] ${label} 第${attempt}次未通过，准备重试 (${attempt + 1}/${attempts})...`);
+        console.log(`${this.logPrefix()} ${label} 第${attempt}次未通过，准备重试 (${attempt + 1}/${attempts})...`);
         await this.delay(retryDelay);
       }
     }
@@ -102,7 +114,7 @@ class WeixinPublisher {
   async serverBaseUrl() {
     try {
       const d = await chrome.storage.local.get('serverPort');
-      const port = parseInt(d.serverPort, 10) || 3000;
+      const port = VPEPure.normalizeServerPort(d.serverPort, 3000);
       return `http://localhost:${port}`;
     } catch (_) { return 'http://localhost:3000'; }
   }
@@ -115,7 +127,7 @@ class WeixinPublisher {
   }
 
   init() {
-    console.log('[视频号发布助手] 初始化中...', this.isInIframe ? '(iframe内)' : '(主页面)');
+    console.log(`${this.logPrefix()} 初始化中...`, this.isInIframe ? '(iframe内)' : '(主页面)');
 
     this.aborted = false;
     this.clickedPublish = false; // 已点击发布按钮：此后拒绝中止，防止重复发布
@@ -126,10 +138,10 @@ class WeixinPublisher {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes['_vpe_abort'] && changes['_vpe_abort'].newValue) {
         if (this.clickedPublish) {
-          console.log('[视频号发布助手] 已点击发布，忽略中止信号');
+          console.log(`${this.logPrefix()} 已点击发布，忽略中止信号`);
         } else {
           this.aborted = true;
-          console.log('[视频号发布助手] storage 中止信号');
+          console.log(`${this.logPrefix()} storage 中止信号`);
         }
       }
     });
@@ -165,11 +177,11 @@ class WeixinPublisher {
           return;
         }
         if (this.clickedPublish) {
-          console.log('[视频号发布助手] 已点击发布，拒绝中止');
+          console.log(`${this.logPrefix()} 已点击发布，拒绝中止`);
           sendResponse({ aborted: false, clicked: true });
         } else {
           this.aborted = true;
-          console.log('[视频号发布助手] 消息中止信号');
+          console.log(`${this.logPrefix()} 消息中止信号`);
           sendResponse({ aborted: true });
         }
         return true;
@@ -177,14 +189,14 @@ class WeixinPublisher {
     });
 
     this.isReady = true;
-    console.log('[视频号发布助手] 初始化完成');
+    console.log(`${this.logPrefix()} 初始化完成`);
   }
 
   startAbortCheck() {
     this.stopAbortCheck();
     this.abortCheckInterval = setInterval(() => {
       if (this.aborted) {
-        console.log('[视频号发布助手] 定时检查: 已中止');
+        console.log(`${this.logPrefix()} 定时检查: 已中止`);
         this.stopAbortCheck();
       }
     }, 200);
@@ -232,7 +244,7 @@ class WeixinPublisher {
     } catch (error) {
       this.stopAbortCheck();
       if (this.aborted) return;
-      console.error('[视频号发布助手] 发布失败:', error);
+      console.error(`${this.logPrefix()} 发布失败:`, error);
       this.notifyProgress('发布失败: ' + error.message, message.videoIndex + 1, message.totalVideos, 'error');
       // 明确失败 → 立即上报，background 按阶段决定重试或记录
       this.reportPublishDone(message.videoIndex, videoNameCache || message.videos[0]?.name, {
@@ -314,7 +326,7 @@ class WeixinPublisher {
    * 每步操作都有重试机制，失败后重试最多3次
    */
   async publishSingleVideo(video, settings, videoPath, videoIndex, totalVideos) {
-    const step = (msg) => console.log(`[视频号发布助手] [${videoIndex+1}/${totalVideos}] ${msg}`);
+    const step = (msg) => console.log(`${this.logPrefix()} [${videoIndex+1}/${totalVideos}] ${msg}`);
     step(`开始发布: ${video.name}`);
 
     const videoInfo = this.parseVideoName(video.name);
@@ -343,20 +355,27 @@ class WeixinPublisher {
 
     // ── 步骤3: 上传视频 ──
     step('获取视频文件...');
-    const file = await this.getVideoFile(videoPath, video.name);
+    let file = await this.getVideoFile(videoPath, video.name);
     if (!file) throw new Error('无法获取视频文件');
-    step(`视频文件大小: ${(file.size / 1024 / 1024).toFixed(1)}MB`);
-    this.reportStage('uploading', videoIndex, file.size);
+    const fileSize = file.size;
+    const fileSizeMB = fileSize / (1024 * 1024);
+    step(`视频文件大小: ${fileSizeMB.toFixed(1)}MB`);
+    if (fileSizeMB >= 500) {
+      console.warn(`${this.logPrefix()} 视频体积较大 (${fileSizeMB.toFixed(1)}MB)，可能占用较多浏览器内存`);
+    }
+    this.reportStage('uploading', videoIndex, fileSize);
 
     step('上传视频中...');
-    const dataTransfer = new DataTransfer();
+    let dataTransfer = new DataTransfer();
     dataTransfer.items.add(file);
     uploadInput.files = dataTransfer.files;
+    file = null;
+    dataTransfer = null;
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
 
     // ── 步骤4: 等待上传完成（按视频大小自适应，超时则继续填写表单） ──
     step('等待视频上传完成...');
-    const uploadOk = await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size));
+    const uploadOk = await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(fileSize));
     if (!uploadOk) step('上传检测超时，继续填写表单...');
     if (this.aborted) return;
 
@@ -369,7 +388,7 @@ class WeixinPublisher {
    * 填写话题 → 设置位置 → 选择活动 → 声明原创 → 定时发布 → 点击发布
    */
   async fillFormAfterUpload({ video, videoInfo, settings, videoIndex, totalVideos }) {
-    const step = (msg) => console.log(`[视频号发布助手] [${videoIndex+1}/${totalVideos}] ${msg}`);
+    const step = (msg) => console.log(`${this.logPrefix()} [${videoIndex+1}/${totalVideos}] ${msg}`);
     const progress = (msg) => this.notifyProgress(msg, videoIndex + 1, totalVideos, 'publishing');
 
     const fullDescription = VPEPure.topicText(settings);
@@ -405,7 +424,7 @@ class WeixinPublisher {
       step(`活动选择${actOk ? '成功' : '失败（未匹配到目标活动，按原有规则继续）'}`);
       if (this.aborted) return;
     } else if (videoInfo.isOriginal) {
-      console.log('[视频号发布助手] 视频文件名包含"原创"，跳过活动选择');
+      console.log(`${this.logPrefix()} 视频文件名包含"原创"，跳过活动选择`);
     }
 
     // ── 声明原创 ──
@@ -489,10 +508,10 @@ class WeixinPublisher {
 
     const elapsed = ((Date.now() - start) / 1000).toFixed(1);
     if (ready) {
-      console.log(`[视频号发布助手] 上传完成检测通过: ${elapsed}秒`);
+      console.log(`${this.logPrefix()} 上传完成检测通过: ${elapsed}秒`);
       return true;
     }
-    console.log(`[视频号发布助手] 上传检测超时(${elapsed}秒)，后续点击发表前仍有按钮就绪门禁兜底`);
+    console.log(`${this.logPrefix()} 上传检测超时(${elapsed}秒)，后续点击发表前仍有按钮就绪门禁兜底`);
     return false;
   }
 
@@ -588,23 +607,30 @@ class WeixinPublisher {
     const videoIndex = message.videoIndex;
     const totalVideos = message.totalVideos;
 
-    console.log('[视频号发布助手] 开始上传视频:', video.name);
+    console.log(`${this.logPrefix()} 开始上传视频:`, video.name);
 
     const videoInfo = this.parseVideoName(video.name);
 
-    const file = await this.getVideoFile(videoPath, video.name);
+    let file = await this.getVideoFile(videoPath, video.name);
     if (!file) {
       throw new Error('无法获取视频文件');
     }
+    const fileSize = file.size;
+    const fileSizeMB = fileSize / (1024 * 1024);
+    if (fileSizeMB >= 500) {
+      console.warn(`${this.logPrefix()} 视频体积较大 (${fileSizeMB.toFixed(1)}MB)，可能占用较多浏览器内存`);
+    }
 
-    const dataTransfer = new DataTransfer();
+    let dataTransfer = new DataTransfer();
     dataTransfer.items.add(file);
     uploadInput.files = dataTransfer.files;
+    file = null;
+    dataTransfer = null;
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
-    this.reportStage('uploading', videoIndex, file.size);
+    this.reportStage('uploading', videoIndex, fileSize);
 
     // 按视频大小自适应等待上传完成（快网即刻通过，弱网耐心等待）
-    await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size, 12));
+    await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(fileSize, 12));
     if (this.aborted) return;
 
     // #18: 与 publishSingleVideo 共用填表发布流程
@@ -613,20 +639,23 @@ class WeixinPublisher {
   }
 
   async getVideoFile(videoPath, videoName) {
-    const fullPath = videoPath.endsWith('/') 
-      ? `${videoPath}${videoName}` 
-      : `${videoPath}/${videoName}`;
-    
+    const sep = videoPath.includes('\\') && !videoPath.includes('/') ? '\\' : '/';
+    const fullPath = (videoPath.endsWith('/') || videoPath.endsWith('\\'))
+      ? `${videoPath}${videoName}`
+      : `${videoPath}${sep}${videoName}`;
+
     try {
       const base = await this.serverBaseUrl();
       const response = await fetch(`${base}/api/video/file?path=${encodeURIComponent(fullPath)}`);
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      const blob = await response.blob();
-      return new File([blob], videoName, { type: VPEPure.mimeForName(videoName) });
+      let blob = await response.blob();
+      const file = new File([blob], videoName, { type: VPEPure.mimeForName(videoName) });
+      blob = null;
+      return file;
     } catch (error) {
-      console.error('[视频号发布助手] 获取视频文件失败:', error);
+      console.error(`${this.logPrefix()} 获取视频文件失败:`, error);
       return null;
     }
   }
@@ -658,14 +687,14 @@ class WeixinPublisher {
    * 【警告】不要随意修改此函数，可能导致描述无法填写！
    */
   async fillDescription(description) {
-    console.log('[视频号发布助手] 开始填写描述，内容:', description);
+    console.log(`${this.logPrefix()} 开始填写描述，内容:`, description);
     
     for (let retry = 0; retry < 10; retry++) {
       let largestElement = null;
       let largestWidth = 0;
       
       const allShadowHosts = document.querySelectorAll('*');
-      console.debug('[视频号发布助手] 第', retry + 1, '次尝试，查找所有元素数量:', allShadowHosts.length);
+      console.debug(`${this.logPrefix()} 第`, retry + 1, '次尝试，查找所有元素数量:', allShadowHosts.length);
       
       for (const host of allShadowHosts) {
         if (host.shadowRoot) {
@@ -688,7 +717,7 @@ class WeixinPublisher {
               const style = window.getComputedStyle(element);
               const isVisible = this.isElementVisible(element) && style.display !== 'none' && style.visibility !== 'hidden';
               
-              console.debug('[视频号发布助手] 检查输入框 - selector:', selector, 'visible:', isVisible, 'width:', rect.width, 'height:', rect.height, 'display:', style.display);
+              console.debug(`${this.logPrefix()} 检查输入框 - selector:`, selector, 'visible:', isVisible, 'width:', rect.width, 'height:', rect.height, 'display:', style.display);
               
               if (!isVisible || rect.width === 0) {
                 continue;
@@ -700,24 +729,24 @@ class WeixinPublisher {
                   placeholder.includes('填写短标题') ||
                   placeholder.includes('字数建议') ||
                   placeholder.includes('6-16个字符')) {
-                console.log('[视频号发布助手] 跳过短标题输入框(placeholder):', placeholder);
+                console.log(`${this.logPrefix()} 跳过短标题输入框(placeholder):`, placeholder);
                 continue;
               }
               
               if (rect.width > largestWidth) {
                 largestWidth = rect.width;
                 largestElement = element;
-                console.debug('[视频号发布助手] 更新最大宽度输入框:', rect.width);
+                console.debug(`${this.logPrefix()} 更新最大宽度输入框:`, rect.width);
               }
             }
           }
         }
       }
       
-      console.log('[视频号发布助手] 最大宽度:', largestWidth);
+      console.log(`${this.logPrefix()} 最大宽度:`, largestWidth);
       
       if (largestElement && largestWidth > 100) {
-        console.log('[视频号发布助手] 找到描述输入框，宽度:', largestWidth);
+        console.log(`${this.logPrefix()} 找到描述输入框，宽度:`, largestWidth);
         largestElement.focus();
         await this.delay(80);
         
@@ -736,16 +765,16 @@ class WeixinPublisher {
 
         const actual = (largestElement.contentEditable === 'true' ? largestElement.textContent : largestElement.value) || '';
         if (!description || actual.trim().length > 0) {
-          console.log('[视频号发布助手] 描述填写完成');
+          console.log(`${this.logPrefix()} 描述填写完成`);
           return true;
         }
       }
       
-      console.log('[视频号发布助手] 未找到合适的描述输入框，等待300ms后重试...');
+      console.log(`${this.logPrefix()} 未找到合适的描述输入框，等待300ms后重试...`);
       await this.delay(300);
     }
     
-    console.log('[视频号发布助手] 10次尝试后仍未找到描述输入框');
+    console.log(`${this.logPrefix()} 10次尝试后仍未找到描述输入框`);
     return false;
   }
 
@@ -760,7 +789,7 @@ class WeixinPublisher {
   async setLocationNone() {
     const shadow = this.getWujieShadow();
     if (!shadow) {
-      console.log('[视频号发布助手] setLocationNone: 未找到 wujie-app shadow root');
+      console.log(`${this.logPrefix()} setLocationNone: 未找到 wujie-app shadow root`);
       return false;
     }
 
@@ -771,7 +800,7 @@ class WeixinPublisher {
     };
 
     if (isAlreadyNone()) {
-      console.log('[视频号发布助手] 当前位置已是"不显示位置"，直接跳过');
+      console.log(`${this.logPrefix()} 当前位置已是"不显示位置"，直接跳过`);
       return true;
     }
 
@@ -780,7 +809,7 @@ class WeixinPublisher {
       const displayWrap = posWrap?.querySelector('.position-display-wrap') ||
                           shadow.querySelector('.position-display-wrap');
       if (!displayWrap) {
-        console.log('[视频号发布助手] 未找到位置选择器 .position-display-wrap');
+        console.log(`${this.logPrefix()} 未找到位置选择器 .position-display-wrap`);
         return false;
       }
 
@@ -820,7 +849,7 @@ class WeixinPublisher {
       }, { timeout: 3000, interval: 80, label: '位置切换验证' });
 
       if (verified) {
-        console.log('[视频号发布助手] 位置已设置为"不显示位置"（已验证）');
+        console.log(`${this.logPrefix()} 位置已设置为"不显示位置"（已验证）`);
         return true;
       }
       return false;
@@ -841,7 +870,7 @@ class WeixinPublisher {
    * 优先级：1) 微信小游戏 + 精确名/名+推广；2) 微信小游戏 + 包含；3) 任意包含（排除不参与活动）
    */
   findBestActivityOption(listArea, activityName) {
-    const itemSelectors = this.overrides.activityItemSelectors || ['.option-item', '.activity-item'];
+    const itemSelectors = this.overrides?.activityItemSelectors || ['.option-item', '.activity-item'];
     const candidates = [];
     const seen = new Set();
 
@@ -883,10 +912,10 @@ class WeixinPublisher {
    * 3. 结果验证必须严格包含目标 activityName，禁止用 includes('小游戏') 或无条件返回 true 放行错选。
    */
   async joinActivity(activityName) {
-    console.log('[视频号发布助手] 开始选择活动:', activityName);
+    console.log(`${this.logPrefix()} 开始选择活动:`, activityName);
     const shadow = this.getWujieShadow();
     if (!shadow) {
-      console.log('[视频号发布助手] 未找到 wujie-app shadow root');
+      console.log(`${this.logPrefix()} 未找到 wujie-app shadow root`);
       return false;
     }
 
@@ -899,7 +928,7 @@ class WeixinPublisher {
     };
 
     if (isTargetSelected()) {
-      console.log('[视频号发布助手] 目标活动已选中，直接跳过:', activityName);
+      console.log(`${this.logPrefix()} 目标活动已选中，直接跳过:`, activityName);
       await this.clearShortTitleInput();
       return true;
     }
@@ -908,7 +937,7 @@ class WeixinPublisher {
       const activityWrap = shadow.querySelector('.activity-display-wrap') ||
                            shadow.querySelector('.activity-display');
       if (!activityWrap) {
-        console.log('[视频号发布助手] 未找到 activity-display');
+        console.log(`${this.logPrefix()} 未找到 activity-display`);
         return false;
       }
 
@@ -926,7 +955,7 @@ class WeixinPublisher {
       }, { timeout: 5000, interval: 80, label: '活动搜索框' });
 
       if (!searchInput) {
-        console.log('[视频号发布助手] 未找到可见的活动搜索框');
+        console.log(`${this.logPrefix()} 未找到可见的活动搜索框`);
         return false;
       }
 
@@ -940,7 +969,7 @@ class WeixinPublisher {
       if (!matched) {
         const beforeSig = this.getActivityListSignature(filterWrap);
         const searchStart = Date.now();
-        console.log('[视频号发布助手] 一次性输入完整活动关键词:', activityName);
+        console.log(`${this.logPrefix()} 一次性输入完整活动关键词:`, activityName);
         searchInput.focus();
         // 关键：直接赋完整值并仅触发 1 次 input，杜绝清空/逐字引发的多请求竞态覆盖
         searchInput.value = activityName;
@@ -979,13 +1008,13 @@ class WeixinPublisher {
         }, { timeout: 12000, interval: 120, label: `活动搜索结果(${activityName})` });
 
         if (!matched || matched.notFound) {
-          console.log('[视频号发布助手] 未搜索到匹配活动:', activityName);
+          console.log(`${this.logPrefix()} 未搜索到匹配活动:`, activityName);
           if (this.isElementVisible(filterWrap)) activityWrap.click();
           return false;
         }
       }
 
-      console.log('[视频号发布助手] 点击匹配活动:', matched.text.substring(0, 50), `(score=${matched.score})`);
+      console.log(`${this.logPrefix()} 点击匹配活动:`, matched.text.substring(0, 50), `(score=${matched.score})`);
       matched.el.scrollIntoView({ behavior: 'instant', block: 'nearest' });
       matched.el.click();
 
@@ -997,20 +1026,20 @@ class WeixinPublisher {
 
       if (verified) {
         const finalText = (shadow.querySelector('.activity-display-wrap')?.textContent || '').trim();
-        console.log('[视频号发布助手] 活动选择验证通过:', finalText);
+        console.log(`${this.logPrefix()} 活动选择验证通过:`, finalText);
         await this.clearShortTitleInput();
         return true;
       }
 
       const currentText = (shadow.querySelector('.activity-display-wrap')?.textContent || '').trim();
-      console.log('[视频号发布助手] 活动选择验证失败，当前显示:', currentText);
+      console.log(`${this.logPrefix()} 活动选择验证失败，当前显示:`, currentText);
       if (filterWrap && this.isElementVisible(filterWrap)) activityWrap.click();
       return false;
     }, { attempts: 2, retryDelay: 400, label: `选择活动(${activityName})` });
   }
 
   async verifySelectedActivity(expectedActivityText) {
-    console.log('[视频号发布助手] 核对选择的活动，期望:', expectedActivityText);
+    console.log(`${this.logPrefix()} 核对选择的活动，期望:`, expectedActivityText);
     
     await this.delay(500);
     
@@ -1023,13 +1052,13 @@ class WeixinPublisher {
           const text = (el.textContent || '').trim();
           
           if (text.includes('微信小游戏 ·') && text.length < 50) {
-            console.log('[视频号发布助手] 找到已选活动:', text);
+            console.log(`${this.logPrefix()} 找到已选活动:`, text);
             
             if (text === expectedActivityText || text.includes(expectedActivityText.replace('微信小游戏 · ', ''))) {
-              console.log('[视频号发布助手] 核对通过');
+              console.log(`${this.logPrefix()} 核对通过`);
               return true;
             } else {
-              console.log('[视频号发布助手] 核对不通过，已选:', text, '期望:', expectedActivityText);
+              console.log(`${this.logPrefix()} 核对不通过，已选:`, text, '期望:', expectedActivityText);
               return false;
             }
           }
@@ -1037,12 +1066,12 @@ class WeixinPublisher {
       }
     }
     
-    console.log('[视频号发布助手] 未找到已选活动元素');
+    console.log(`${this.logPrefix()} 未找到已选活动元素`);
     return false;
   }
 
   async clearShortTitleInput() {
-    console.log('[视频号发布助手] 尝试清除短标题输入框...');
+    console.log(`${this.logPrefix()} 尝试清除短标题输入框...`);
     
     const shadowHosts = document.querySelectorAll('*');
     for (const host of shadowHosts) {
@@ -1060,7 +1089,7 @@ class WeixinPublisher {
               placeholder.includes('短标题') ||
               placeholder.includes('6-16个字符')) {
             
-            console.log('[视频号发布助手] 找到短标题输入框，清除内容');
+            console.log(`${this.logPrefix()} 找到短标题输入框，清除内容`);
             
             input.focus();
             await this.delay(100);
@@ -1076,7 +1105,7 @@ class WeixinPublisher {
             
             input.blur();
             
-            console.log('[视频号发布助手] 短标题输入框已清除');
+            console.log(`${this.logPrefix()} 短标题输入框已清除`);
             return true;
           }
         }
@@ -1109,7 +1138,7 @@ class WeixinPublisher {
    */
   async setScheduledPublish(videoIndex, totalVideos, firstVideoScheduled = false) {
     const rawScheduledTime = await this.getScheduledTime(videoIndex, firstVideoScheduled);
-    console.log('[视频号发布助手] 原始计划发布时间:', rawScheduledTime);
+    console.log(`${this.logPrefix()} 原始计划发布时间:`, rawScheduledTime);
 
     if (videoIndex === 0 && rawScheduledTime) {
       this._originalScheduledTime = rawScheduledTime;
@@ -1117,29 +1146,29 @@ class WeixinPublisher {
 
     const safe = VPEPure.ensureFutureScheduleTime(rawScheduledTime, 5);
     if (!safe) {
-      console.error('[视频号发布助手] 定时时间格式无效:', rawScheduledTime);
+      console.error(`${this.logPrefix()} 定时时间格式无效:`, rawScheduledTime);
       return false;
     }
     if (safe.adjusted) {
-      console.log('[视频号发布助手] 定时时间已过或不足5分钟，已自动顺延为:', safe.scheduledTime);
+      console.log(`${this.logPrefix()} 定时时间已过或不足5分钟，已自动顺延为:`, safe.scheduledTime);
     }
 
     const parsed = VPEPure.parseDateTimeStr(safe.scheduledTime);
     if (!parsed) return false;
 
     this.syncExpectedTimestamp(parsed.timestamp, parsed.formatted);
-    console.log('[视频号发布助手] 已同步期望定时时间戳到 background:', parsed.formatted, parsed.timestamp);
+    console.log(`${this.logPrefix()} 已同步期望定时时间戳到 background:`, parsed.formatted, parsed.timestamp);
 
     const shadow = this.getWujieShadow();
     if (!shadow) {
-      console.log('[视频号发布助手] setScheduledPublish: 未找到 wujie-app shadow root');
+      console.log(`${this.logPrefix()} setScheduledPublish: 未找到 wujie-app shadow root`);
       return false;
     }
 
     return this.withRetry(async () => {
       const postTimeWrap = shadow.querySelector('.post-time-wrap');
       if (!postTimeWrap) {
-        console.log('[视频号发布助手] 未找到 .post-time-wrap 定时发表容器');
+        console.log(`${this.logPrefix()} 未找到 .post-time-wrap 定时发表容器`);
         return false;
       }
 
@@ -1149,7 +1178,7 @@ class WeixinPublisher {
         return t === '定时' || (t.includes('定时') && !t.includes('不定时'));
       });
       if (!schedRadio) {
-        console.log('[视频号发布助手] 未找到"定时"单选按钮');
+        console.log(`${this.logPrefix()} 未找到"定时"单选按钮`);
         return false;
       }
 
@@ -1201,13 +1230,13 @@ class WeixinPublisher {
 
     const pad2 = n => String(n).padStart(2, '0');
     let expectedStr = `${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)} ${targetHour}:${targetMinute}`;
-    console.log('[视频号发布助手] 开始选择日期时间:', expectedStr);
+    console.log(`${this.logPrefix()} 开始选择日期时间:`, expectedStr);
 
     const postTimeWrap = shadow.querySelector('.post-time-wrap');
     const dateDl = postTimeWrap?.querySelector('dl.weui-desktop-picker__date-time') ||
                    shadow.querySelector('dl.weui-desktop-picker__date-time');
     if (!dateDl) {
-      console.log('[视频号发布助手] 未找到日期时间选择器 dl');
+      console.log(`${this.logPrefix()} 未找到日期时间选择器 dl`);
       return false;
     }
 
@@ -1218,7 +1247,7 @@ class WeixinPublisher {
 
     const errTipInit = postTimeWrap?.querySelector('.pub-time-err-tip');
     if (dateInput.value === expectedStr && (!errTipInit || !this.isElementVisible(errTipInit))) {
-      console.log('[视频号发布助手] 当前定时值已精确匹配:', expectedStr);
+      console.log(`${this.logPrefix()} 当前定时值已精确匹配:`, expectedStr);
       return true;
     }
 
@@ -1244,7 +1273,7 @@ class WeixinPublisher {
     for (let step = 0; step < 24; step++) {
       const curYM = this.getCurrentYearMonth(dateDd);
       if (!curYM) {
-        console.log('[视频号发布助手] 无法解析日历当前年月');
+        console.log(`${this.logPrefix()} 无法解析日历当前年月`);
         return false;
       }
       const diff = VPEPure.compareYearMonth(curYM.year, curYM.month, targetYear, targetMonth);
@@ -1252,7 +1281,7 @@ class WeixinPublisher {
 
       const navBtn = diff > 0 ? this.findNextMonthButton(dateDd) : this.findPrevMonthButton(dateDd);
       if (!navBtn || !this.isElementVisible(navBtn) || this.isButtonDisabled(navBtn)) {
-        console.error(`[视频号发布助手] 无法切换到目标月份 ${targetYear}-${pad2(targetMonth)}（可能超出平台允许范围）`);
+        console.error(`${this.logPrefix()} 无法切换到目标月份 ${targetYear}-${pad2(targetMonth)}（可能超出平台允许范围）`);
         return false;
       }
 
@@ -1267,7 +1296,7 @@ class WeixinPublisher {
 
     const finalYM = this.getCurrentYearMonth(dateDd);
     if (!finalYM || finalYM.year !== targetYear || finalYM.month !== targetMonth) {
-      console.error('[视频号发布助手] 翻页后年月不匹配，当前:', finalYM, '目标:', targetYear, targetMonth);
+      console.error(`${this.logPrefix()} 翻页后年月不匹配，当前:`, finalYM, '目标:', targetYear, targetMonth);
       return false;
     }
 
@@ -1280,7 +1309,7 @@ class WeixinPublisher {
     });
 
     if (!targetDayLink) {
-      console.error(`[视频号发布助手] 未找到可选日期: ${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)}（可能已过期或超出最大天数）`);
+      console.error(`${this.logPrefix()} 未找到可选日期: ${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)}（可能已过期或超出最大天数）`);
       return false;
     }
 
@@ -1297,7 +1326,7 @@ class WeixinPublisher {
     const timeIcon = timeDl?.querySelector(':scope > dt .weui-desktop-icon__time');
     const timeDd = timeDl?.querySelector(':scope > dd.weui-desktop-picker__dd__time');
     if (!timeDl || !timeDd) {
-      console.log('[视频号发布助手] 未找到内层时间选择器');
+      console.log(`${this.logPrefix()} 未找到内层时间选择器`);
       return false;
     }
 
@@ -1321,7 +1350,7 @@ class WeixinPublisher {
     const hourOl = timeDd.querySelector('ol.weui-desktop-picker__time__hour');
     const minOl = timeDd.querySelector('ol.weui-desktop-picker__time__minute');
     if (!hourOl || !minOl) {
-      console.log('[视频号发布助手] 未找到时/分独立列');
+      console.log(`${this.logPrefix()} 未找到时/分独立列`);
       return false;
     }
 
@@ -1336,11 +1365,11 @@ class WeixinPublisher {
         li => !(li.className || '').includes('weui-desktop-picker__disabled')
       );
       if (!hourLi) {
-        console.error('[视频号发布助手] 当前日期无任何可选小时');
+        console.error(`${this.logPrefix()} 当前日期无任何可选小时`);
         return false;
       }
       targetHour = (hourLi.textContent || '').trim();
-      console.log('[视频号发布助手] 目标小时不可选，已安全顺延至首个可选小时:', targetHour);
+      console.log(`${this.logPrefix()} 目标小时不可选，已安全顺延至首个可选小时:`, targetHour);
     }
 
     hourLi.scrollIntoView({ behavior: 'instant', block: 'center' });
@@ -1358,11 +1387,11 @@ class WeixinPublisher {
         li => !(li.className || '').includes('weui-desktop-picker__disabled')
       );
       if (!minLi) {
-        console.error('[视频号发布助手] 当前小时无任何可选分钟');
+        console.error(`${this.logPrefix()} 当前小时无任何可选分钟`);
         return false;
       }
       targetMinute = (minLi.textContent || '').trim();
-      console.log('[视频号发布助手] 目标分钟不可选，已安全顺延至首个可选分钟:', targetMinute);
+      console.log(`${this.logPrefix()} 目标分钟不可选，已安全顺延至首个可选分钟:`, targetMinute);
     }
 
     minLi.scrollIntoView({ behavior: 'instant', block: 'center' });
@@ -1402,12 +1431,12 @@ class WeixinPublisher {
     }, { timeout: 2500, interval: 80, label: `定时结果验证(${expectedStr})` });
 
     if (verified) {
-      console.log('[视频号发布助手] 定时日期时间选择验证通过:', dateInput.value);
+      console.log(`${this.logPrefix()} 定时日期时间选择验证通过:`, dateInput.value);
       return true;
     }
 
     const errText = postTimeWrap?.querySelector('.pub-time-err-tip')?.textContent?.trim() || '';
-    console.error(`[视频号发布助手] 定时日期时间校验未通过: 期望="${expectedStr}", 实际="${dateInput.value}", 错误="${errText}"`);
+    console.error(`${this.logPrefix()} 定时日期时间校验未通过: 期望="${expectedStr}", 实际="${dateInput.value}", 错误="${errText}"`);
     return false;
   }
 
@@ -1486,36 +1515,11 @@ class WeixinPublisher {
   }
 
   calculateScheduledTime(videoIndex, firstVideoScheduled = false) {
-    // 优先使用用户设定的原始时间，而非当前时间
-    const baseStr = this._originalScheduledTime || null;
-    const now = baseStr ? new Date(baseStr.replace(/-/g, '/')) : new Date();
-    let totalMinutes = 0;
-
-    if (firstVideoScheduled && videoIndex === 0) {
-      return this.formatTimeForDisplay(now);
-    }
-
-    // 从原始时间计算偏移，每个视频独立计算
-    for (let i = 0; i < videoIndex; i++) {
-      const randomMinutes = 40 + Math.floor(Math.random() * 49);
-      totalMinutes += randomMinutes;
-    }
-    if (firstVideoScheduled && videoIndex > 0) {
-      totalMinutes += 5 + Math.floor(Math.random() * 10);
-    }
-
-    const scheduledDate = new Date(now.getTime() + totalMinutes * 60 * 1000);
-
-    return this.formatTimeForDisplay(scheduledDate);
+    return VPEPure.calculateScheduledTime(videoIndex, firstVideoScheduled, this._originalScheduledTime || null);
   }
 
   formatTimeForDisplay(date) {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    return `${year}-${month}-${day} ${hours}:${minutes}`;
+    return VPEPure.formatDateTime(date);
   }
 
   /**
@@ -1569,15 +1573,15 @@ class WeixinPublisher {
    * 【重要】声明原创（快速条件等待 + 真实状态校验 + 弹窗安全清理重试）
    */
   async declareOriginal() {
-    console.log('[视频号发布助手] ========== 开始原创声明流程 ==========');
+    console.log(`${this.logPrefix()} ========== 开始原创声明流程 ==========`);
     const shadow = this.getWujieShadow();
     if (!shadow) {
-      console.log('[视频号发布助手] declareOriginal: 未找到 wujie-app shadow root');
+      console.log(`${this.logPrefix()} declareOriginal: 未找到 wujie-app shadow root`);
       return false;
     }
 
     if (this.isOriginalDeclared(shadow)) {
-      console.log('[视频号发布助手] 原创声明已勾选（ant-checkbox-checked），直接跳过');
+      console.log(`${this.logPrefix()} 原创声明已勾选（ant-checkbox-checked），直接跳过`);
       return true;
     }
 
@@ -1588,7 +1592,7 @@ class WeixinPublisher {
       const clickTarget = declareBox?.querySelector('input[type="checkbox"]') ||
                           declareBox?.querySelector('.ant-checkbox-wrapper');
       if (!declareBox || !clickTarget) {
-        console.log('[视频号发布助手] 未找到原创声明复选框 .declare-original-checkbox');
+        console.log(`${this.logPrefix()} 未找到原创声明复选框 .declare-original-checkbox`);
         return false;
       }
 
@@ -1603,7 +1607,7 @@ class WeixinPublisher {
 
       if (!dialog) {
         if (this.isOriginalDeclared(shadow)) return true;
-        console.log('[视频号发布助手] 未检测到原创声明弹窗');
+        console.log(`${this.logPrefix()} 未检测到原创声明弹窗`);
         return false;
       }
 
@@ -1620,11 +1624,11 @@ class WeixinPublisher {
       });
 
       if (verified) {
-        console.log('[视频号发布助手] 原创声明成功（ant-checkbox-checked 已确认）');
+        console.log(`${this.logPrefix()} 原创声明成功（ant-checkbox-checked 已确认）`);
         return true;
       }
 
-      console.log('[视频号发布助手] 原创声明未生效，清理弹窗准备重试');
+      console.log(`${this.logPrefix()} 原创声明未生效，清理弹窗准备重试`);
       await this.dismissOriginalDialogIfOpen(shadow);
       return false;
     }, { attempts: 2, retryDelay: 300, label: '声明原创' });
@@ -1647,7 +1651,7 @@ class WeixinPublisher {
     }, { timeout: 4000, interval: 80, label: '原创条款复选框' });
 
     if (!protoWrap) {
-      console.log('[视频号发布助手] 弹窗内未找到可见的 .original-proto-wrapper');
+      console.log(`${this.logPrefix()} 弹窗内未找到可见的 .original-proto-wrapper`);
       return false;
     }
 
@@ -1672,12 +1676,12 @@ class WeixinPublisher {
     }, { timeout: 4000, interval: 60, label: '声明原创按钮变为可用' });
 
     if (!confirmBtn) {
-      console.log('[视频号发布助手] "声明原创"按钮仍处于禁用态(weui-desktop-btn_disabled)');
+      console.log(`${this.logPrefix()} "声明原创"按钮仍处于禁用态(weui-desktop-btn_disabled)`);
       return false;
     }
 
     confirmBtn.click();
-    console.log('[视频号发布助手] 已点击"声明原创"确认按钮');
+    console.log(`${this.logPrefix()} 已点击"声明原创"确认按钮`);
     return true;
   }
 
@@ -1695,8 +1699,8 @@ class WeixinPublisher {
    * 查找页面上最优的可见"发表/发布"按钮（不过滤禁用态，供门禁轮询使用）
    */
   findPublishButton(shadow) {
-    const p1Texts = this.overrides.publishButtonTextsP1 || ['发表', '发布'];
-    const p2Texts = this.overrides.publishButtonTextsP2 || ['立即发表', '立即发布'];
+    const p1Texts = this.overrides?.publishButtonTextsP1 || ['发表', '发布'];
+    const p2Texts = this.overrides?.publishButtonTextsP2 || ['立即发表', '立即发布'];
     const roots = [shadow || this.getWujieShadow(), document].filter(Boolean);
     const publishButtons = [];
 
@@ -1719,7 +1723,7 @@ class WeixinPublisher {
   }
 
   async clickPublish(videoName, videoIndex, totalVideos, scheduledFlag = false) {
-    console.log('[视频号发布助手] 查找并等待发布按钮就绪...');
+    console.log(`${this.logPrefix()} 查找并等待发布按钮就绪...`);
     const shadow = this.getWujieShadow();
 
     // 弱网与大视频兜底门禁：必须等待发表按钮去除 weui-desktop-btn_disabled 才允许进入提交！
@@ -1732,7 +1736,7 @@ class WeixinPublisher {
 
     if (readyBtn) {
       const text = (readyBtn.textContent || '').trim();
-      console.log('[视频号发布助手] 发表按钮已就绪，点击:', text);
+      console.log(`${this.logPrefix()} 发表按钮已就绪，点击:`, text);
       readyBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
       await this.delay(150);
 
@@ -1746,7 +1750,7 @@ class WeixinPublisher {
         return;
       }
       readyBtn.click();
-      console.log('[视频号发布助手] 已点击发布按钮');
+      console.log(`${this.logPrefix()} 已点击发布按钮`);
 
       // 进入安全边界：已实际提交发布请求，background 禁止自动重试
       this.clickedPublish = true;
@@ -1766,7 +1770,7 @@ class WeixinPublisher {
     const errMsg = existsBtn
       ? '发表按钮60秒内仍处于禁用状态（可能视频尚未上传完成或表单校验未通过）'
       : '未找到发布按钮';
-    console.error('[视频号发布助手]', errMsg);
+    console.error(this.logPrefix(), errMsg);
     // 未实际点击发布 → 仍处于安全阶段，上报失败由 background 决定重试
     this.reportPublishDone(videoIndex, videoName, { status: 'failed', error: errMsg });
     return { success: false };
@@ -1891,5 +1895,5 @@ class WeixinPublisher {
   }
 }
 
-console.log('[视频号发布助手] 脚本加载');
+console.log(`[视频号发布助手 v${chrome.runtime?.getManifest?.()?.version || ''}] 脚本加载`);
 const publisher = new WeixinPublisher();

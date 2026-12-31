@@ -164,6 +164,93 @@
   }
 
   /**
+   * 比较两个语义化版本号（允许前导 v），返回 >0 / 0 / <0
+   */
+  function compareVersions(a, b) {
+    const parse = v => String(v || '').trim().replace(/^v/i, '').split('.').map(part => {
+      const n = parseInt(part, 10);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    });
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(3, pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    }
+    return 0;
+  }
+
+  /**
+   * 规范化本地服务端口号（1~65535，非法或含非数字字符时回退默认值）
+   */
+  function normalizeServerPort(port, fallback = 3000) {
+    const raw = String(port ?? '').trim();
+    if (!/^\d+$/.test(raw)) return fallback;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+  }
+
+  /**
+   * 为整批发布任务预先按平台顺序分配确定性的定时发布时间（格式 YYYY-MM-DD HH:MM）
+   * - 同平台相邻两条严格递增，间隔 40~88 分钟，杜绝独立随机导致的时间倒挂或撞车
+   * - 持久化到任务对象后，单条失败重试仍保持同一预定时间不漂移
+   */
+  function assignScheduledTimes(tasks, settings = {}, nowMs = Date.now(), randomFn = Math.random) {
+    const list = Array.isArray(tasks) ? tasks : [];
+    const scheduledPublish = settings?.scheduledPublish === true;
+    const baseStr = scheduledPublish && settings?.scheduleTime
+      ? String(settings.scheduleTime).replace('T', ' ')
+      : null;
+    const parsedBase = baseStr ? parseDateTimeStr(baseStr) : null;
+    const alignedNowMs = Math.floor(nowMs / 60000) * 60000;
+
+    // 统计各平台任务总数，兼容未携带 platformTotal 的调用方
+    const totals = {};
+    for (const t of list) {
+      const p = t.platform || 'default';
+      totals[p] = (totals[p] || 0) + 1;
+    }
+
+    const indexByPlatform = {};
+    const cursorByPlatform = {};
+
+    return list.map((task) => {
+      const p = task.platform || 'default';
+      const idx = indexByPlatform[p] || 0;
+      indexByPlatform[p] = idx + 1;
+      const total = task.platformTotal ?? totals[p];
+      const nextStepMin = () => 40 + Math.floor(randomFn() * 49);
+
+      let scheduledTime = null;
+      if (scheduledPublish) {
+        if (idx === 0) {
+          if (parsedBase) {
+            cursorByPlatform[p] = parsedBase.timestamp;
+          } else {
+            const lead = 5 + Math.floor(randomFn() * 10);
+            cursorByPlatform[p] = alignedNowMs + lead * 60000;
+          }
+        } else {
+          cursorByPlatform[p] = (cursorByPlatform[p] ?? alignedNowMs) + nextStepMin() * 60000;
+        }
+        scheduledTime = formatDateTime(new Date(cursorByPlatform[p]));
+      } else if (p === 'weixin' && total > 1) {
+        // 视频号未勾选定时发布但有多条视频时：首条立即发布，第 2 条起顺序顺延 40~88 分钟
+        if (idx === 0) {
+          cursorByPlatform[p] = alignedNowMs;
+          scheduledTime = null;
+        } else {
+          cursorByPlatform[p] = (cursorByPlatform[p] ?? alignedNowMs) + nextStepMin() * 60000;
+          scheduledTime = formatDateTime(new Date(cursorByPlatform[p]));
+        }
+      }
+
+      return { ...task, scheduledTime };
+    });
+  }
+
+  /**
    * 计算定时发布时间（格式 YYYY-MM-DD HH:MM）
    * - 有基准时间（用户设定）：第一个视频用基准时间，后续每个视频累加 40~88 分钟随机间隔
    * - 无基准时间：第一个视频在当前时间 +5~15 分钟
@@ -215,7 +302,10 @@
     parseDateTimeStr,
     parsePickerYearMonth,
     compareYearMonth,
+    compareVersions,
+    normalizeServerPort,
     ensureFutureScheduleTime,
+    assignScheduledTimes,
     calculateScheduledTime,
     waitSecondsForFileSize,
     mimeForName

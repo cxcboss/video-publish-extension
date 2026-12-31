@@ -72,11 +72,13 @@ test.after(() => {
   if (fs.existsSync(retryFile)) fs.rmSync(retryFile, { force: true });
 });
 
-test('健康检查可用', async () => {
+test('健康检查可用并返回端口与磁盘扩展版本', async () => {
   const r = await fetch(`${baseUrl()}/health`);
   assert.strictEqual(r.status, 200);
   const d = await r.json();
   assert.strictEqual(d.status, 'ok');
+  assert.strictEqual(d.port, port);
+  assert.ok(d.diskExtensionVersion === null || /^\d+\.\d+\.\d+$/.test(d.diskExtensionVersion));
 });
 
 test('安全：恶意网页 Origin 被拒绝', async () => {
@@ -362,4 +364,87 @@ test('一次性关机凭据、60 秒倒计时、取消与回收站确认均受�
   assert.strictEqual(await post(trash + 'confirm', next), 404);
   assert.strictEqual(moved.length, 1);
   assert.ok(fs.existsSync(videoFile));
+});
+
+test('/api/videos 跳过目录中无法 stat 的悬空软链接而不返回 500', async () => {
+  const brokenLink = path.join(tmpDir, '悬空链接.mp4');
+  try {
+    fs.symlinkSync(path.join(tmpDir, 'does-not-exist-target.mp4'), brokenLink);
+  } catch (_) {
+    // 部分无软链权限的 Windows 环境直接跳过软链创建
+    return;
+  }
+  try {
+    const r = await fetch(`${baseUrl()}/api/videos?path=${encodeURIComponent(tmpDir)}`);
+    assert.strictEqual(r.status, 200);
+    const d = await r.json();
+    assert.strictEqual(d.videos.length, 1);
+    assert.strictEqual(d.videos[0].name, '测试视频.mp4');
+  } finally {
+    fs.rmSync(brokenLink, { force: true });
+  }
+});
+
+test('/api/directories 不传 path 时回退用户主目录且返回 currentPath', async () => {
+  const r = await fetch(`${baseUrl()}/api/directories`);
+  assert.strictEqual(r.status, 200);
+  const d = await r.json();
+  assert.strictEqual(d.currentPath, os.homedir());
+  assert.ok(Array.isArray(d.directories));
+});
+
+test('损坏的 JSON 历史文件启动时自动备份为 .corrupt.bak 并安全回退空数组', async () => {
+  const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpe-corrupt-'));
+  const badHistory = path.join(corruptDir, 'history.json');
+  const goodRetry = path.join(corruptDir, 'retry.json');
+  const fakeExtDir = path.join(corruptDir, 'ext');
+  fs.mkdirSync(fakeExtDir);
+  fs.writeFileSync(path.join(fakeExtDir, 'manifest.json'), JSON.stringify({ version: '9.8.7' }));
+  fs.writeFileSync(badHistory, '{ broken json', 'utf8');
+
+  const srv = spawn(process.execPath, ['server.js'], {
+    cwd: SERVER_DIR,
+    env: {
+      ...process.env,
+      PORT: '0',
+      VPE_HISTORY_FILE: badHistory,
+      VPE_RETRY_FILE: goodRetry,
+      VPE_EXTENSION_DIR: fakeExtDir
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try {
+    const srvPort = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('临时服务启动超时')), 10000);
+      srv.stdout.on('data', chunk => {
+        const m = chunk.toString().match(/运行在 http:\/\/localhost:(\d+)/);
+        if (m) { clearTimeout(t); resolve(parseInt(m[1], 10)); }
+      });
+      srv.on('exit', code => { clearTimeout(t); reject(new Error(`临时服务提前退出: ${code}`)); });
+    });
+
+    const health = await (await fetch(`http://127.0.0.1:${srvPort}/health`)).json();
+    assert.strictEqual(health.diskExtensionVersion, '9.8.7');
+
+    const hist = await (await fetch(`http://127.0.0.1:${srvPort}/api/publish-history`)).json();
+    assert.strictEqual(hist.total, 0);
+    const files = fs.readdirSync(corruptDir);
+    assert.ok(files.some(f => f.startsWith('history.json.corrupt.') && f.endsWith('.bak')), '应生成损坏备份文件');
+
+    // 写入一条记录，确认原子写入不遗留 .tmp 文件
+    await fetch(`http://127.0.0.1:${srvPort}/api/publish-record`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoName: 'ok.mp4', videoPath: corruptDir, platform: 'douyin', status: 'success' })
+    });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const afterFiles = fs.readdirSync(corruptDir);
+    assert.ok(!afterFiles.some(f => f.endsWith('.tmp')), '原子写入完成后不应残留 .tmp 文件');
+    const saved = JSON.parse(fs.readFileSync(badHistory, 'utf8'));
+    assert.strictEqual(saved.length, 1);
+  } finally {
+    srv.kill();
+    fs.rmSync(corruptDir, { recursive: true, force: true });
+  }
 });

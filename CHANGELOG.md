@@ -5,6 +5,49 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.12.0] - 2027-01-01
+
+> **更新范围**：全量发布（Chrome 插件 + 本地服务 + Mac APP + Windows APP），建议桌面端用户下载新版安装包升级以获得日志排障、端口同步、版本刷新提醒、防降级保护、离线 ZIP 更新及 Windows 持久化静默自启等能力。
+
+### 核心修复（Chrome 插件）
+
+1. **修复多视频定时发布时间倒挂与单条重试漂移**
+   - **根因**：此前 `calculateScheduledTime` 在每条视频执行时从基准时间独立随机累加 `videoIndex` 次 `40~88` 分钟，导致排在后面的视频可能比前一条更早发布或撞在同一分钟，单条失败重试时时间还会漂移。
+   - **修复**：在 `shared/pure.js` 新增 `assignScheduledTimes`，启动发布前按平台顺序累加生成严格单调递增的确定性排程并持久化到队列与 `storage.session`；`background.js` 优先返回预分配时间，单条重试时间不变；侧边栏发布队列直接展示每条预计发布时间徽标。
+2. **抖音脚本 `douyin.js` 全面现代化重构**
+   - 引入条件轮询 `waitFor`、安全步骤重试 `withRetry` 与统一禁用态门禁 `isButtonDisabled`（覆盖原生 `disabled`、`aria-disabled` 与 Semi/AntD 禁用类），全面替代旧版固定长盲等并随时响应中止信号。
+   - 星图任务搜索改为原生 `HTMLInputElement.prototype.value` setter **一次性写入完整搜索词并仅触发 1 次 `input`**，彻底消除逐字输入竞态，并缩短渐进懒加载滚动耗时。
+   - 定时发布接入 `VPEPure.ensureFutureScheduleTime` 过期自动顺延，并将失败兜底由 UTC `toISOString()`（中国时区少 8 小时）修复为本地时区 `VPEPure.formatDateTime`。
+   - 清理在 Chrome Isolated World 永不生效的 `__reactFiber$` 死代码；上传等待检测补充上传进度文本判断；大视频（`>= 500MB`）输出内存告警并在注入 `DataTransfer` 后及时释放局部引用。
+3. **移除抖音任务多余的 `chrome.debugger` 挂载**
+   - `needsDebugger` 改为仅视频号确需定时发布时才附加调试器，不再拦截抖音分片上传请求，消除抖音发布时的上传拖慢与浏览器顶部“正在调试此浏览器”黄条。
+4. **插件更新后 Chrome 未重载自动感知与常驻提醒**
+   - 本地服务 `/health` 实时返回磁盘插件版本 `diskExtensionVersion`；侧边栏对比运行版本与磁盘版本不一致时，在顶部常驻显示提醒横幅并提供「复制 `chrome://extensions`」按钮。
+5. **侧边栏与运行期细节优化**
+   - 恢复已过期的定时发布时间时自动更新为 `当前+10分钟` 并给出提示。
+   - `background.js`、`weixin.js`、`douyin.js` 控制台日志前缀统一带上版本号（如 `[视频号发布助手 v2.12.0]`），便于多扩展并存排障。
+   - 多视频切换间隔由固定 `8s` 提速至 `4s`，旧标签页清理延迟缩至 `2s`；`weixin.js` 同样增加大视频内存告警与引用释放。
+
+### 本地服务加固（`local-server/server.js`）
+
+- **原子落盘与损坏自动备份**：`publish_history.json` 与 `retry_queue.json` 改为写临时文件 `.tmp` 后 `rename` 原子替换（兼容 Windows 短暂锁重试）；启动读取 JSON 损坏时自动备份为 `.corrupt.<timestamp>.bak` 后安全回退空数组，杜绝断电/强杀丢失数据。
+- **目录与文件容错**：`/api/videos` 对单文件 `statSync` 增加 `try/catch` 隔离，悬空软链或无权限文件不再拖垮整个目录返回 500；`/api/directories` 默认路径改为 `os.homedir()`，并在 Windows 下支持顶层多盘符（`C:\`、`D:\` 等）浏览与切换。
+- **健康检查增强**：`/health` 新增返回实际监听 `port` 与磁盘插件版本 `diskExtensionVersion`。
+
+### Mac 与 Windows 桌面端 APP 升级
+
+- **彻底修复 Windows 开机“静默自启”一次性 Bug**：取消开机后即删的 `_silent_start` 临时文件，改为在 Windows 注册表启动项中持久化写入 `"$exePath" --silent` 参数，由 `main(args)` 判断静默启动到托盘；老版本用户升级启动时自动迁移补齐参数。
+- **双端本地服务日志落盘与排障**：不再丢弃 Node.js 子进程 `stdout`/`stderr`，改为追加写入用户目录 `logs/server.log`（超过 `5MB` 自动轮转为 `.1`），实时捕获 `EADDRINUSE` 端口占用并给出清晰错误提示，双端界面新增「日志」一键查看按钮。
+- **「重新安装插件」防降级覆盖保护**：安装前比对已装版本与 APP 内置版本，若已装版本更高则弹出二次确认，防止误操作将在线更新的新版覆盖回旧版。
+- **更新完成刷新指引弹窗**：在线更新或离线导入完成后弹出明确指引对话框（含一键复制 `chrome://extensions`），不再 2 秒闪退提示。
+- **在线更新体验升级与离线兜底**：GitHub API 请求新增 `User-Agent` 与 `ETag` (`If-None-Match`) 缓存减少 60 次/小时限流并区分 403/429 限流提示；支持真实下载百分比进度条；双端新增「导入本地 ZIP」与「发布页」快捷入口。
+- **全链路端口配置统一**：`manifest.json` 放宽本地回环权限为 `http://localhost/*` 与 `http://127.0.0.1/*`；Mac 与 Windows APP 均开放本地服务端口配置并自动持久化（`PORT` 环境变量传入），同时传递 `VPE_EXTENSION_DIR` 支撑版本感知；Windows 自动关机兼容自定义端口。
+
+### 工程与发布流程治理
+
+- **统一主干分支**：将 `desktop-installers` 合并回 `main`，消除默认分支长期落后的问题。
+- **解耦纯插件发版与桌面端 CI**：`.github/workflows/test.yml` 移除 `on: release` 自动触发安装包编译，改为仅在 `workflow_dispatch` 显式传入 `tag` 时才触发 Mac/Windows 打包上传，避免纯插件小版本发布重复编译 DMG/EXE。
+
 ## [2.11.2] - 2027-01-01
 
 > **更新范围**：仅发布 Chrome 插件更新（`chrome-extension-v2.11.2.zip`），修复 `v2.11.1` 在 CI Chromium 冒烟测试（`tests/topic-fields.cjs`）中的契约兼容性问题，无需更新桌面 APP。

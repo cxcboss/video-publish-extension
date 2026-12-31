@@ -7,13 +7,20 @@ on:
       - 'chrome-extension/**'
       - 'local-server/**'
       - 'tests/**'
+      - 'scripts/**'
       - '.github/workflows/test.yml'
-  release:
-    types: [published]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'chrome-extension/**'
+      - 'local-server/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - '.github/workflows/test.yml'
   workflow_dispatch:
     inputs:
       tag:
-        description: '留空仅运行测试。填写已有 Release 或草稿标签（如 v2.11.0）时，测试通过后补发安装包'
+        description: '留空仅运行测试。填写已有 Release 或草稿标签（如 v2.12.0）时，测试通过后构建并补发双端桌面安装包'
         required: false
         type: string
 
@@ -39,6 +46,9 @@ jobs:
           node --check chrome-extension/shared/pure.js
           node --check local-server/server.js
 
+      - name: Verify synced assets and versions
+        run: node scripts/check-assets.mjs
+
       - name: Install deps
         working-directory: local-server
         run: npm ci
@@ -55,11 +65,12 @@ jobs:
           node scripts/check-assets.mjs --installed "$RUNNER_TEMP/plugin"
           NODE_PATH="$RUNNER_TEMP/browser/node_modules" xvfb-run -a node tests/extension-smoke.cjs "$RUNNER_TEMP/plugin"
 
+  # 仅通过 workflow_dispatch 显式传入 tag 时触发桌面安装包构建，避免纯插件小版本发布误编译 DMG/EXE
   installers:
     needs: test
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
     with:
-      tag: ${{ github.event.release.tag_name || inputs.tag }}
+      tag: ${{ inputs.tag }}

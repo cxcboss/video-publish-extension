@@ -51,7 +51,20 @@ async function main() {
     assert.equal(await page.locator('#custom-topics').isVisible(), false);
     assert.equal(await page.locator('#ai-config-wrap, #ai-key, #auto-generate').count(), 0);
     assert.deepEqual(await page.evaluate(() => chrome.runtime.getManifest().host_permissions),
-      ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'http://localhost:3000/*', 'http://127.0.0.1:3000/*']);
+      ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'http://localhost/*', 'http://127.0.0.1/*']);
+    // 默认磁盘版本与运行版本一致，未重载提醒横幅应隐藏；当磁盘版本更高时横幅展示
+    assert.equal(await page.isVisible('#reload-banner'), false);
+    await page.route('**/health', async route => {
+      const resp = await route.fetch();
+      const body = await resp.json();
+      await route.fulfill({ response: resp, json: { ...body, diskExtensionVersion: '9.9.9' } });
+    });
+    await page.evaluate(() => document.getElementById('server-port').dispatchEvent(new Event('change')));
+    await page.waitForSelector('#reload-banner:not(.hidden)');
+    assert.match(await page.innerText('#reload-banner-text'), /v9\.9\.9/);
+    await page.unroute('**/health');
+    await page.evaluate(() => document.getElementById('server-port').dispatchEvent(new Event('change')));
+    await page.waitForSelector('#reload-banner', { state: 'hidden' });
     const toggle = page.locator('#custom-topics-enabled + .toggle-switch');
     const activityToggle = page.locator('#custom-activity-enabled + .toggle-switch');
     assert.equal(await page.isChecked('#custom-activity-enabled'), false);

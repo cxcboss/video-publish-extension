@@ -1,12 +1,15 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { execFile } = require('node:child_process');
 const desktop = require('./desktop');
 const { historyPage } = require('./insights');
 
 const app = express();
-const PORT = process.env.PORT === '0' ? 0 : parseInt(process.env.PORT, 10) || 3000;
+const rawPort = String(process.env.PORT ?? '').trim();
+const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : NaN;
+const PORT = rawPort === '0' ? 0 : (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3000);
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.webm'];
 const MIME_TYPES = {
@@ -66,21 +69,70 @@ app.use((req, res, next) => {
 
 app.use(express.json());
 
-// ========== 历史记录（内存缓存 + 串行写队列） ==========
+// ========== 原子落盘与 JSON 容错加载 ==========
+
+/**
+ * 原子写入 JSON 文件：先写入同目录临时文件再 rename 替换，防止强杀或断电导致目标文件截断损坏
+ */
+async function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    await fs.promises.writeFile(tmpPath, content, 'utf8');
+    // Windows 偶发杀毒/索引器短时占用目标文件，rename 做有限重试
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code) || attempt === 3) throw err;
+        await new Promise(resolve => setTimeout(resolve, 40 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * 安全加载 JSON 数组文件；文件损坏时自动保留 .corrupt.<ts>.bak 备份后再回退空数组
+ */
+function loadJsonArray(filePath, label) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+    throw new Error('根结构不是数组');
+  } catch (e) {
+    console.error(`加载${label}失败:`, e.message);
+    try {
+      if (fs.existsSync(filePath)) {
+        const backup = `${filePath}.corrupt.${Date.now()}.bak`;
+        fs.copyFileSync(filePath, backup);
+        console.error(`已备份损坏的${label}文件至:`, backup);
+      }
+    } catch (bakErr) {
+      console.error(`备份损坏的${label}失败:`, bakErr.message);
+    }
+    return [];
+  }
+}
+
+// ========== 历史记录（内存缓存 + 串行原子写队列） ==========
 
 let historyCache = null;
 let writeChain = Promise.resolve();
 
 function loadHistory() {
   if (historyCache !== null) return historyCache;
-  try {
-    if (fs.existsSync(HISTORY_FILE)) {
-      historyCache = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
-    }
-  } catch (e) {
-    console.error('加载历史记录失败:', e.message);
-  }
-  if (!Array.isArray(historyCache)) historyCache = [];
+  historyCache = loadJsonArray(HISTORY_FILE, '历史记录');
   return historyCache;
 }
 
@@ -88,9 +140,7 @@ function saveHistory(history) {
   historyCache = Array.isArray(history) ? history.slice(0, MAX_HISTORY) : [];
   const snapshot = JSON.stringify(historyCache, null, 2);
   writeChain = writeChain
-    .then(() => new Promise((resolve, reject) => {
-      fs.writeFile(HISTORY_FILE, snapshot, 'utf8', err => (err ? reject(err) : resolve()));
-    }))
+    .then(() => atomicWriteFile(HISTORY_FILE, snapshot))
     .catch(err => console.error('保存历史记录失败:', err.message));
 }
 
@@ -101,14 +151,7 @@ let retryWriteChain = Promise.resolve();
 
 function loadRetryQueue() {
   if (retryCache !== null) return retryCache;
-  try {
-    if (fs.existsSync(RETRY_FILE)) {
-      retryCache = JSON.parse(fs.readFileSync(RETRY_FILE, 'utf8'));
-    }
-  } catch (e) {
-    console.error('加载重发队列失败:', e.message);
-  }
-  if (!Array.isArray(retryCache)) retryCache = [];
+  retryCache = loadJsonArray(RETRY_FILE, '重发队列');
   return retryCache;
 }
 
@@ -116,9 +159,7 @@ function saveRetryQueue(items) {
   retryCache = Array.isArray(items) ? items : [];
   const snapshot = JSON.stringify(retryCache, null, 2);
   retryWriteChain = retryWriteChain
-    .then(() => new Promise((resolve, reject) => {
-      fs.writeFile(RETRY_FILE, snapshot, 'utf8', err => (err ? reject(err) : resolve()));
-    }))
+    .then(() => atomicWriteFile(RETRY_FILE, snapshot))
     .catch(err => console.error('保存重发队列失败:', err.message));
 }
 
@@ -236,14 +277,21 @@ app.get('/api/videos', (req, res) => {
       })
       .map(file => {
         const filePath = path.join(dirPath, file);
-        const stats = fs.statSync(filePath);
-        return {
-          name: file,
-          path: filePath,
-          size: stats.size,
-          modified: stats.mtime
-        };
+        try {
+          const stats = fs.statSync(filePath);
+          if (!stats.isFile()) return null;
+          return {
+            name: file,
+            path: filePath,
+            size: stats.size,
+            modified: stats.mtime
+          };
+        } catch (err) {
+          console.warn('跳过无法读取的视频条目:', filePath, err.message);
+          return null;
+        }
       })
+      .filter(Boolean)
       .sort((a, b) => b.modified - a.modified);
 
     res.json({ videos });
@@ -367,8 +415,52 @@ app.post('/api/choose-directory', (req, res) => {
   });
 });
 
+function listWindowsDrives() {
+  const drives = [];
+  // 从 C: 开始扫描（跳过 A:/B: 软驱，避免阻塞或弹出无盘符异常）
+  for (let code = 67; code <= 90; code++) {
+    const root = `${String.fromCharCode(code)}:\\`;
+    try {
+      if (fs.existsSync(root)) drives.push({ name: root, path: root });
+    } catch (_) {}
+  }
+  return drives;
+}
+
+function readDiskExtensionVersion() {
+  const candidates = [];
+  if (process.env.VPE_EXTENSION_DIR) candidates.push(process.env.VPE_EXTENSION_DIR);
+  candidates.push(path.resolve(__dirname, '..', 'chrome-extension'));
+  for (const dir of candidates) {
+    try {
+      const manifestPath = path.join(dir, 'manifest.json');
+      if (!fs.existsSync(manifestPath)) continue;
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (typeof manifest?.version === 'string' && /^\d+\.\d+\.\d+$/.test(manifest.version)) {
+        return manifest.version;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
 app.get('/api/directories', (req, res) => {
-  const basePath = req.query.path || process.env.HOME;
+  const requested = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+
+  if (process.platform === 'win32' && (requested === '__DRIVES__' || requested === '/')) {
+    return res.json({
+      directories: listWindowsDrives(),
+      currentPath: '',
+      parentPath: null,
+      isDriveRoot: true
+    });
+  }
+
+  let basePath = requested || os.homedir() || process.env.HOME || '/';
+  // Windows 下把 "C:" 规范化为 "C:\\"，防止 path.join('C:', sub) 拼出盘符相对路径
+  if (process.platform === 'win32' && /^[A-Za-z]:$/.test(basePath)) {
+    basePath += '\\';
+  }
 
   try {
     const items = fs.readdirSync(basePath, { withFileTypes: true });
@@ -380,14 +472,25 @@ app.get('/api/directories', (req, res) => {
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    res.json({ directories, currentPath: basePath, parentPath: path.dirname(basePath) });
+    const parent = path.dirname(basePath);
+    const parentPath = (process.platform === 'win32' && parent === basePath)
+      ? '__DRIVES__'
+      : parent;
+
+    res.json({ directories, currentPath: basePath, parentPath, isDriveRoot: false });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString(), windowsShutdown: desktop.windowsShutdown });
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    port: server.address()?.port || PORT,
+    windowsShutdown: desktop.windowsShutdown,
+    diskExtensionVersion: readDiskExtensionVersion()
+  });
 });
 
 const server = app.listen(PORT, () => {
@@ -396,3 +499,15 @@ const server = app.listen(PORT, () => {
   console.log('支持的格式:', VIDEO_EXTENSIONS.join(', '));
   console.log('发布历史记录将保存到:', HISTORY_FILE);
 });
+
+// 优雅退出：等待历史记录和重发队列的原子写队列落盘后再退出
+let shuttingDown = false;
+function gracefulShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.close(() => {});
+  Promise.allSettled([writeChain, retryWriteChain]).finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
