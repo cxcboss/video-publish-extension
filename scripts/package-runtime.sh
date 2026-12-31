@@ -9,6 +9,13 @@ mkdir -p "$bin" "$service"
 cp local-server/{server.js,package.json,package-lock.json} "$service/"
 (cd "$service" && npm ci --omit=dev --ignore-scripts --no-fund --no-audit)
 
+# 只清理打包副本中的文档、类型声明和测试。保留许可证、运行代码及数据表。
+find "$service/node_modules" -type f \( \
+  -iname 'readme.md' -o -iname 'history.md' -o -iname 'changelog.md' -o \
+  -name '*.d.ts' -o -name 'tsconfig.json' -o -name '.package-lock.json' -o \
+  -path '*/.github/*' -o -path '*/test/*' -o -path '*/tests/*' \
+\) -delete
+
 # SHA-256 对应 https://nodejs.org/dist/v22.24.0/SHASUMS256.txt
 version=v22.24.0
 download() {
@@ -32,15 +39,12 @@ case "$RUNNER_OS" in
     ;;
   macOS)
     download darwin-arm64.tar.gz 3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b
-    download darwin-x64.tar.gz c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741
-    for cpu in arm64 x64; do
-      name="node-$version-darwin-$cpu"
-      tar -xzf "$work/$name.tar.gz" -C "$work" "$name/bin/node" "$name/LICENSE"
-    done
-    cp "$work/node-$version-darwin-arm64/LICENSE" "$service/NODE-LICENSE.txt"
-    lipo -create "$work"/node-*-darwin-*/bin/node -output "$bin/node"
-    lipo "$bin/node" -verify_arch x86_64 arm64
-    codesign --force --sign - "$bin/node"
+    name="node-$version-darwin-arm64"
+    tar -xzf "$work/$name.tar.gz" -C "$work" "$name/bin/node" "$name/LICENSE"
+    cp "$work/$name/LICENSE" "$service/NODE-LICENSE.txt"
+    cp "$work/$name/bin/node" "$bin/node"
+    test "$(lipo -archs "$bin/node")" = arm64
+    codesign --verify --strict "$bin/node"
     ;;
   *) echo "Unsupported target: $RUNNER_OS" >&2; exit 1 ;;
 esac

@@ -6,13 +6,11 @@ app="$stage/AI视频发布助手.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 mkdir -p "$bin" "$resources/chrome-extension" dist
-for arch in arm64 x86_64; do
-  swift build --package-path mac-app -c release --arch "$arch"
-  output=$(swift build --package-path mac-app -c release --arch "$arch" --show-bin-path)
-  cp "$output/AIVideoPublisher" "$RUNNER_TEMP/launcher-$arch"
-done
-lipo -create "$RUNNER_TEMP/launcher-arm64" "$RUNNER_TEMP/launcher-x86_64" -output "$bin/AIVideoPublisher"
-lipo "$bin/AIVideoPublisher" -verify_arch x86_64 arm64
+swift build --package-path mac-app -c release --arch arm64
+output=$(swift build --package-path mac-app -c release --arch arm64 --show-bin-path)
+cp "$output/AIVideoPublisher" "$bin/"
+strip -x "$bin/AIVideoPublisher"
+test "$(lipo -archs "$bin/AIVideoPublisher")" = arm64
 
 git archive HEAD:chrome-extension | tar -x -C "$resources/chrome-extension"
 bash scripts/package-runtime.sh "$bin" "$resources/local-server"
@@ -37,8 +35,8 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 ln -s /Applications "$stage/Applications"
-dmg="dist/video-publisher-v$version-mac-universal.dmg"
-hdiutil create -volname "AI视频发布助手" -srcfolder "$stage" -ov -format UDZO "$dmg"
+dmg="dist/video-publisher-v$version-mac-arm64.dmg"
+hdiutil create -volname "AI视频发布助手" -srcfolder "$stage" -ov -format ULMO "$dmg"
 hdiutil verify "$dmg"
 
 # 从打包好的只读映像运行服务测试，确保不依赖仓库或本机 npm。
@@ -47,5 +45,10 @@ hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
 trap 'hdiutil detach "$mount"' EXIT
 contents="$mount/AI视频发布助手.app/Contents"
 test -x "$contents/MacOS/AIVideoPublisher"
+for executable in AIVideoPublisher node; do
+  arch=$(lipo -archs "$contents/MacOS/$executable")
+  echo "$executable: $arch"
+  test "$arch" = arm64
+done
 cmp chrome-extension/manifest.json "$contents/Resources/chrome-extension/manifest.json"
 VPE_TEST_SERVER_DIR="$contents/Resources/local-server" "$contents/MacOS/node" --test tests/server.test.js

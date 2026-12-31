@@ -14,7 +14,8 @@ OutputDir=..\dist
 OutputBaseFilename=video-publisher-v{#AppVersion}-windows-x64-setup
 UninstallDisplayIcon={app}\win_app.exe
 SetupIconFile=windows\runner\resources\app_icon.ico
-Compression=lzma2
+Compression=lzma2/ultra64
+LZMANumFastBytes=273
 SolidCompression=yes
 WizardStyle=modern
 

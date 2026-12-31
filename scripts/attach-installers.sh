@@ -8,7 +8,7 @@ version=$(node -p "require('./chrome-extension/manifest.json').version")
   echo "Release $tag 与插件版本 v$version 不一致" >&2; exit 1;
 }
 zip="chrome-extension-$tag.zip"
-mac="video-publisher-$tag-mac-universal.dmg"
+mac="video-publisher-$tag-mac-arm64.dmg"
 win="video-publisher-$tag-windows-x64-setup.exe"
 release() { gh api "repos/$repo/releases/tags/$tag"; }
 before=$(release)
