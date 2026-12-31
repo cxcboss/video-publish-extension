@@ -1,0 +1,68 @@
+// 仅在 about:blank 中模拟页面。使用真实 contenteditable、Shadow DOM、File 和表单填写逻辑。
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+module.exports = async function testTopicFields(context, extension) {
+  const defaultText = '#动画 #奇葩游戏 #游戏视频 #小游戏 #休闲游戏';
+  const custom = '今天玩什么？\n#游戏  #新话题 🎮';
+  for (const platform of ['douyin', 'weixin']) {
+    const page = await context.newPage();
+    await page.setContent('<input type="file" accept="video/*"><section></section>');
+    await page.addScriptTag({ path: path.join(extension, 'shared/pure.js') });
+    const code = fs.readFileSync(path.join(extension, 'content', platform + '.js'), 'utf8');
+    // 测试环境不注册平台或扩展监听器。
+    await page.addScriptTag({ content: code.replace(/const publisher = new (\w+)\(\);/, 'window.publisher = Object.create($1.prototype);') });
+    const other = await context.newPage();
+    await other.bringToFront();
+    const session = await context.newCDPSession(page);
+    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    const results = await page.evaluate(async ({ platform, custom }) => {
+      const target = document.querySelector('section');
+      const root = platform === 'douyin' ? target : target.attachShadow({ mode: 'open' });
+      root.innerHTML = '<div contenteditable="true" data-placeholder="话题" style="width:480px;height:96px;white-space:pre-wrap"></div>';
+      const field = root.firstElementChild;
+      const calls = [];
+      let scheduled = false;
+      const noop = () => {};
+      const input = document.querySelector('input');
+      const p = window.publisher;
+      Object.assign(p, {
+        overrides: {}, notifyProgress: noop, reportStage: noop, reportPublishDone: noop,
+        delay: noop, waitForDomReady: noop, waitForPageReady: noop, waitForUploadComplete: () => true,
+        findUploadInputInDocument: () => input, getVideoFile: () => new File(['video'], '测试.mp4'),
+        setLocationNone: noop, joinActivity: () => true, selectStarTask: () => true,
+        getScheduledTime: () => '2030-01-01 12:00', closeAllPickers: noop,
+        setScheduledPublish: () => { scheduled = true; },
+        clickPublish: (...args) => { calls.push([field.innerText.trimEnd(), scheduled, args[3]]); return true; },
+        verifyPublishResult: () => ({ success: true })
+      });
+      for (const [name, enabled] of [['普通.mp4', false], ['小游戏-测试.mp4', false], ['小游戏-测试.mp4', true]]) {
+        field.textContent = '';
+        scheduled = false;
+        const settings = { customTopicsEnabled: enabled, customTopics: custom, scheduledPublish: enabled, scheduleTime: '2030-01-01T12:00' };
+        await p.publishSingleVideo({ name }, settings, '/test', 0, 1);
+      }
+      if (platform === 'weixin') {
+        field.textContent = '';
+        await p.doUpload(input, { videos: [{ name: '123.mp4' }], videoIndex: 0, totalVideos: 1,
+          settings: { customTopicsEnabled: true, customTopics: custom } });
+      }
+      field.remove();
+      let stopped = false;
+      try {
+        await p.publishSingleVideo({ name: '测试.mp4' }, { customTopicsEnabled: true, customTopics: custom }, '/test', 0, 1);
+      } catch (err) { stopped = /未找到自定义话题/.test(err.message); }
+      return { calls, stopped, focused: document.hasFocus(), hidden: document.hidden };
+    }, { platform, custom });
+    assert.equal(results.focused, false);
+    assert.equal(results.stopped, true);
+    assert.deepEqual(results.calls.map(r => r[0]), platform === 'douyin'
+      ? [defaultText, '#抖音小游戏', custom] : [defaultText, defaultText, custom, custom]);
+    assert.equal(results.calls[2][1], true);
+    if (platform === 'weixin') assert.equal(results.calls[2][2], true);
+    console.log(platform, '失焦状态下填写默认、星图和自定义话题通过，页面隐藏状态', results.hidden);
+    await other.close();
+    await page.close();
+  }
+};

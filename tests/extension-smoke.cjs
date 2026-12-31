@@ -9,7 +9,7 @@ const path = require('node:path');
 
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vpe-smoke-'));
-  const extension = path.resolve('chrome-extension');
+  const extension = path.resolve(process.argv[2] || 'chrome-extension');
   const server = spawn(process.execPath, ['local-server/server.js'], {
     env: { ...process.env, PORT: '0', VPE_HISTORY_FILE: path.join(root, 'history.json'),
       VPE_RETRY_FILE: path.join(root, 'retry.json') },
@@ -31,24 +31,98 @@ async function main() {
     }
 
     context = await chromium.launchPersistentContext(path.join(root, 'profile'), {
-      channel: 'chromium', headless: true,
+      channel: 'chromium', headless: !process.env.DISPLAY,
       args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension]
     });
+    await context.route(/^https:\/\/(creator\.douyin\.com|channels\.weixin\.qq\.com)\//, route => route.abort());
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
-    await worker.evaluate(serverPort => chrome.storage.local.set({ serverPort }), new URL(base).port);
+    await worker.evaluate(serverPort => chrome.storage.local.set({
+      serverPort, autoGenerate: true, videoContent: '旧设置', aiKey: 'test-placeholder'
+    }), new URL(base).port);
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(new URL('/popup/popup.html', worker.url()).href);
+    assert.equal(await page.evaluate(() => chrome.runtime.getManifest().version),
+      require('../chrome-extension/manifest.json').version);
     assert.equal(await page.evaluate(async () => (await chrome.runtime.sendMessage({action: 'ping'})).ready), true);
     await page.waitForSelector('#status-dot.on');
+    assert.equal(await page.locator('#custom-topics-enabled').isChecked(), false);
+    assert.equal(await page.locator('#custom-topics').isVisible(), false);
+    assert.equal(await page.locator('#ai-config-wrap, #ai-key, #auto-generate').count(), 0);
+    assert.deepEqual(await page.evaluate(() => chrome.runtime.getManifest().host_permissions),
+      ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'http://localhost:3000/*', 'http://127.0.0.1:3000/*']);
+    const toggle = page.locator('#custom-topics-enabled + .toggle-switch');
+    await toggle.click();
+    const text = '原样输入  #游戏\n#新话题';
+    await page.fill('#custom-topics', text);
+    await page.waitForFunction(async value => (await chrome.storage.local.get('customTopics')).customTopics === value, text);
+    await page.reload();
+    await page.waitForSelector('#custom-topics');
+    assert.equal(await page.inputValue('#custom-topics'), text);
+    await toggle.click();
+    assert.equal(await page.isVisible('#custom-topics'), false);
+    await toggle.click();
+    // Linux 或旧服务无法打开系统窗口时，自动使用内置浏览。
+    await page.click('#browse-btn');
+    await page.waitForSelector('#dir-mask');
+    await page.click('#dir-close');
     await page.click('#retry-banner-btn');
     await page.waitForFunction(() => document.querySelector('#retry-banner-count').textContent === '1');
     assert.equal(await page.locator('#video-list input:checked').count(), 1);
     assert.match(await page.locator('#publish-queue').innerText(), /同名\.mp4/);
     const remaining = (await (await fetch(queue)).json()).items;
     assert.deepEqual(remaining.map(item => item.videoPath), [path.join(root, '目录二')]);
+    // 模拟系统返回选择、取消和迟到响应。禁止把测试发布消息发往真实后台。
+    await page.evaluate(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = msg => {
+        if (msg.action === 'startPublishFlow') {
+          window.testFlow = msg;
+          return Promise.resolve({ success: true });
+        }
+        if (msg.action === 'stopPublish') {
+          return Promise.resolve({ success: true, completed: ['其他.mp4'], unpublished: '同名.mp4' });
+        }
+        return send(msg);
+      };
+      const request = window.fetch;
+      window.fetch = (url, opts) => {
+        if (!url.endsWith('/api/choose-directory')) return request(url, opts);
+        return Promise.resolve(Response.json({ path: window.testPath ?? null }));
+      };
+    });
+    await page.click('#browse-btn');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '已取消选择');
+    assert.equal(await page.inputValue('#video-path'), path.join(root, '目录一'));
+    await page.evaluate(dir => { window.testPath = dir; }, path.join(root, '目录二'));
+    await page.click('#browse-btn');
+    await page.waitForFunction(() => document.querySelectorAll('#video-list input:checked').length === 2);
+    assert.equal(await page.inputValue('#video-path'), path.join(root, '目录二'));
+    await page.click('#douyin-btn');
+    await page.fill('#custom-topics', '   ');
+    await page.click('#publish-btn');
+    assert.match(await page.textContent('#status-text'), /请填写自定义话题/);
+    assert.equal(await page.evaluate(() => window.testFlow), undefined);
+    await page.fill('#custom-topics', text);
+    await page.click('#publish-btn');
+    await page.waitForFunction(() => !!window.testFlow);
+    const settings = await page.evaluate(() => window.testFlow.settings);
+    assert.equal(settings.customTopics, text);
+    assert.equal(settings.customTopicsEnabled, true);
+    assert.equal('aiKey' in settings || 'autoGenerate' in settings, false);
+    await page.click('#publish-btn');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '已停止');
+    assert.equal(await page.locator('#video-list input:checked').count(), 1);
+    assert.match(await page.innerText('#publish-queue'), /未发布/);
+    await toggle.click();
+    await page.evaluate(() => { delete window.testFlow; });
+    await page.click('#publish-btn');
+    await page.waitForFunction(() => !!window.testFlow);
+    assert.equal(await page.evaluate(() => window.testFlow.settings.customTopics), '');
+    await page.click('#publish-btn');
     assert.deepEqual(errors, []);
+    await require('./topic-fields.cjs')(context, extension);
     console.log('已验证扩展后台、侧边栏、服务连接和跨目录重发队列');
   } finally {
     await context?.close();

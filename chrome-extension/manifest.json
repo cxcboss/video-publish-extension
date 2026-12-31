@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AI 视频发布助手",
-  "version": "2.10.1",
-  "description": "AI驱动的视频自动发布工具，支持抖音和视频号平台",
+  "name": "视频发布助手",
+  "version": "2.11.0",
+  "description": "支持抖音和视频号的批量发布、定时发布和自定义话题。",
   "permissions": [
     "storage",
     "tabs",
@@ -14,13 +14,7 @@
     "https://creator.douyin.com/*",
     "https://channels.weixin.qq.com/*",
     "http://localhost:3000/*",
-    "http://127.0.0.1:3000/*",
-    "https://api.xiaomi.com/*",
-    "https://api.xiaomimimo.com/*",
-    "https://api.openai.com/*",
-    "https://generativelanguage.googleapis.com/*",
-    "https://ark.cn-beijing.volces.com/*",
-    "https://api.deepseek.com/*"
+    "http://127.0.0.1:3000/*"
   ],
   "action": {
     "default_icon": {

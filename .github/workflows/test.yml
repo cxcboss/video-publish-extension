@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '留空仅运行测试。填写已有 Release 标签（如 v2.10.0）时，测试通过后补发安装包'
+        description: '留空仅运行测试。填写已有 Release 或草稿标签（如 v2.11.0）时，测试通过后补发安装包'
         required: false
         type: string
 
@@ -50,7 +50,10 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.66.1
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium --no-shell
-          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/extension-smoke.cjs
+          git archive --format=zip --output="$RUNNER_TEMP/plugin.zip" HEAD:chrome-extension
+          unzip -q "$RUNNER_TEMP/plugin.zip" -d "$RUNNER_TEMP/plugin"
+          node scripts/check-assets.mjs --installed "$RUNNER_TEMP/plugin"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" xvfb-run -a node tests/extension-smoke.cjs "$RUNNER_TEMP/plugin"
 
   installers:
     needs: test

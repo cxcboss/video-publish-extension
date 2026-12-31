@@ -31,9 +31,9 @@ git status
 
 ## 新版本
 
-桌面端通过 GitHub 的最新 Release 获取插件。必须先准备 `chrome-extension-vX.Y.Z.zip`，根目录包含 `manifest.json`。旧版启动器读取第一个附件，因此发布 Release 时就要带上插件 ZIP，桌面安装包随后补入。
+桌面端通过 GitHub 的最新 Release 获取插件。插件文件名为 `chrome-extension-vX.Y.Z.zip`，根目录包含 `manifest.json`。旧版启动器读取第一个附件，因此插件 ZIP 必须最先上传。
 
-在检查通过的 main 提交上运行。下列命令只推送本次标签，不会推送其他本地标签。
+在检查通过、已推送的提交上准备草稿。将草稿的目标固定在该提交，确保整个发布使用同一份源码。先确认远端没有同名标签或 Release。
 
 ```bash
 set -e
@@ -41,36 +41,41 @@ version=$(node -p "require('./chrome-extension/manifest.json').version")
 tag="v$version"
 node scripts/check-assets.mjs
 test -z "$(git status --porcelain)"
-mkdir -p dist
-zip="dist/chrome-extension-$tag.zip"
-git archive --format=zip --output="$zip" HEAD:chrome-extension
-unzip -t "$zip"
-test "$(unzip -p "$zip" manifest.json | jq -r .version)" = "$version"
-git tag "$tag"
-git push origin main "refs/tags/$tag"
-gh release create "$tag" "$zip" --verify-tag --title "$tag" --generate-notes
+branch=$(git branch --show-current)
+test "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" = "$(git rev-parse HEAD)"
+test -z "$(git ls-remote origin "refs/tags/$tag")"
+gh release create "$tag" --draft --target "$(git rev-parse HEAD)" --title "$tag" --generate-notes
+gh workflow run test.yml --ref "$branch" -f tag="$tag"
 ```
+
+等工作流成功后，检查草稿中的版本、更新说明、三个附件及 SHA-256，然后在 Releases 页面发布。草稿阶段不会触发用户的更新提醒。
 
 ## 桌面安装包
 
-发布 Release 后，`Test and release` 比对版本和 Windows 资源，执行 Node.js 测试、Chromium 扩展加载、两端更新器测试和原生构建。安装包内置 Node.js 和锁定的生产依赖。Windows 还附带 VC++ 运行库。构建会从挂载的 DMG 和静默安装的 Windows 目录启动服务，运行接口测试。
+`Test and release` 比对版本和 Windows 资源，执行 Node.js 测试、Chromium 加载解压后的插件 ZIP、两端更新器测试和原生构建。安装包内置 Node.js 和锁定的生产依赖。Windows 还附带 VC++ 运行库。构建会从挂载的 DMG 和静默安装的 Windows 目录读取服务，运行接口测试。
 
-所有检查通过后，只有上传任务获得 `contents: write` 权限，追加以下两个附件。
+所有检查通过后，只有上传任务获得 `contents: write` 权限。对目标提交匹配的空草稿先上传插件 ZIP，然后补充以下两个附件。
 
 | 附件 | 适用平台 |
 |---|---|
 | `video-publisher-vX.Y.Z-windows-x64-setup.exe` | Windows x64，按用户安装 |
-| `video-publisher-vX.Y.Z-mac-universal.dmg` | macOS 13+，Intel 和 Apple 芯片 |
+| `video-publisher-vX.Y.Z-mac-arm64.dmg` | macOS 13+，仅 Apple 芯片 |
 
 - 普通分支构建、单独运行 `Build Mac App` 或 `Build Windows App` 只会创建保留 7 天的测试产物。单独推送标签不会创建 Release。
 - 如需补发，选择 Actions → Test and release → Run workflow，选择构建源码所在分支或标签，并填入**已有** Release 标签。两者版本号必须一致。原插件 ZIP 必须已存在，上传脚本不会替换任何已有附件，也不会改动版本说明或标签。
-- 若构建失败，可在 Actions 查看失败步骤并重跑。更新 Node.js 时应同时核对 `scripts/package-runtime.sh` 中的版本和三个官方归档的 SHA-256。
+- 若构建失败，可在 Actions 查看失败步骤并重跑。更新 Node.js 时应同时核对 `scripts/package-runtime.sh` 中的版本和两个官方归档的 SHA-256。
 - 目前使用 macOS 本地签名（ad hoc），没有 Developer ID 公证或 Windows 发布者签名。升级 App 前先停止服务并退出旧版本，插件、发布历史和重发队列存放在用户目录。
 
 ```bash
 gh run list --workflow test.yml --limit 3
 gh release view "$tag" --json url,assets --jq '.url, .assets[].name'
 ```
+
+## 图标与成品验证
+
+- 图标源文件为 `desktop-icons/app.svg`。仅修改图标时才需要 ImageMagick 7 和 `@resvg/resvg-js@2.6.2`，在仓库根目录运行 `node scripts/render-icons.cjs`，提交生成的 `mac-app/AppIcon.icns` 和 `win_app/windows/runner/resources/app_icon.ico`。日常打包直接使用成品。
+- 工作流从 ZIP、只读 DMG 和静默安装后的 Windows 目录读取插件，逐个文件比对同一提交。Mac 交叉编译时会校验三个可执行文件均仅为 arm64，并在构建机上用同版本 Node.js 运行映像内的服务测试。
+- 系统目录选择器与内置 Node.js 放在同一个目录。成品验证只初始化选择器，不实际弹窗。手动验收时还应分别试选中文目录、取消、切换至内置浏览及后台运行中停止。
 
 ## 回滚
 

@@ -206,3 +206,35 @@ test('重发队列只移除已导入的视频，保留同名异目录和新增�
   const remaining = (await (await fetch(url)).json()).items;
   assert.deepStrictEqual(remaining.map(item => item.videoPath), ['目录二', '目录三']);
 });
+
+test('手动停止的记录标为未发布，包括历史列表和分页展示', async () => {
+  const result = await fetch(baseUrl() + '/api/publish-record', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ videoName: '停止.mp4', videoPath: tmpDir, status: 'unknown', stopped: true })
+  });
+  assert.strictEqual((await result.json()).record.status, 'unpublished');
+  const html = await (await fetch(baseUrl())).text();
+  assert.match(html, /未发布<\/span>/);
+  assert.match(html, /record\.status === 'unpublished' \? '未发布'/);
+});
+
+test('系统选择器不接受普通网页、无来源或格式不正确的请求', async () => {
+  for (const origin of ['', 'https://creator.douyin.com', 'http://localhost:3000', 'chrome-extension://other']) {
+    const r = await fetch(baseUrl() + '/api/choose-directory', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: '{}'
+    });
+    assert.strictEqual(r.status, 403);
+  }
+  const r = await fetch(baseUrl() + '/api/choose-directory', {
+    method: 'POST', headers: { Origin: 'chrome-extension://' + 'a'.repeat(32) }, body: 'bad request'
+  });
+  assert.strictEqual(r.status, 403);
+});
+
+test('内置目录浏览保留本机父路径和中文目录', async () => {
+  const folder = path.join(tmpDir, '视频 甲');
+  fs.mkdirSync(folder, { recursive: true });
+  const result = await (await fetch(baseUrl() + '/api/directories?path=' + encodeURIComponent(tmpDir))).json();
+  assert.strictEqual(result.parentPath, path.dirname(tmpDir));
+  assert.ok(result.directories.some(d => d.path === folder));
+});

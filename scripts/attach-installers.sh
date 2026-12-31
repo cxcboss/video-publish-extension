@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 只给已存在的 Release 补装缺失附件，不创建/移动标签，不覆盖任何同名附件。
+# 只给已存在的 Release 补充缺失附件，不创建/移动标签，不覆盖任何同名附件。
 set -euo pipefail
 tag=$1
 repo=${GITHUB_REPOSITORY:-cxcboss/video-publish-extension}
@@ -10,8 +10,28 @@ version=$(node -p "require('./chrome-extension/manifest.json').version")
 zip="chrome-extension-$tag.zip"
 mac="video-publisher-$tag-mac-arm64.dmg"
 win="video-publisher-$tag-windows-x64-setup.exe"
-release() { gh api "repos/$repo/releases/tags/$tag"; }
+for name in "$mac" "$win"; do
+  [[ -s "dist/$name" ]] || { echo "缺少 dist/$name" >&2; exit 1; }
+done
+# 已发布版本和草稿均使用 Release 的固定 ID，避免误写到其他版本。
+api_url=$(gh release view "$tag" --repo "$repo" --json apiUrl --jq .apiUrl)
+release() { gh api "$api_url"; }
 before=$(release)
+if jq -e '.draft' <<<"$before" >/dev/null; then
+  # 仅当草稿明确指向本次构建的提交时，才允许为它生成插件。
+  jq -e --arg sha "$(git rev-parse HEAD)" --arg tag "$tag" \
+    '.target_commitish == $sha and .tag_name == $tag' <<<"$before" >/dev/null
+  if jq -e '.assets | length == 0' <<<"$before" >/dev/null; then
+    git archive --format=zip --output="dist/$zip" HEAD:chrome-extension
+    unzip -tq "dist/$zip"
+    test "$(unzip -p "dist/$zip" manifest.json | jq -r .version)" = "$version"
+    gh release upload "$tag" --repo "$repo" "dist/$zip"
+    before=$(release)
+    hash="sha256:$(sha256sum "dist/$zip" | cut -d' ' -f1)"
+    jq -e --arg zip "$zip" --arg hash "$hash" \
+      '.assets[0].name == $zip and .assets[0].digest == $hash' <<<"$before" >/dev/null
+  fi
+fi
 zip_id=$(jq -er --arg zip "$zip" '.assets[] | select(.name == $zip and .state == "uploaded" and .size > 0) | .id' <<<"$before") || {
   echo "缺少 $zip，请先上传插件 ZIP" >&2; exit 1;
 }
@@ -19,7 +39,6 @@ zip_id=$(jq -er --arg zip "$zip" '.assets[] | select(.name == $zip and .state ==
 # 两个成品都齐全才上传。重跑时安装包时间戳可能变化，保留已发布的附件。
 pending=()
 for name in "$mac" "$win"; do
-  [[ -s "dist/$name" ]] || { echo "缺少 dist/$name" >&2; exit 1; }
   if jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<<"$before" >/dev/null; then
     echo "保留已有附件 $name"
   else

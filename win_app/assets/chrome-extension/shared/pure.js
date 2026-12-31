@@ -20,10 +20,6 @@
     '.wmv': 'video/x-ms-wmv'
   };
 
-  function hasChinese(text) {
-    return /[\u4e00-\u9fa5]/.test(text);
-  }
-
   /**
    * 从文件名解析抖音星图任务：匹配 "小游戏-xxx" 格式，去尾"推广"
    * 返回 { activityName, searchTerm } 或 null
@@ -52,23 +48,14 @@
     return result;
   }
 
-  /**
-   * 视频号判断是否使用 AI 生成内容
-   * 规则：
-   * 1. 未勾选 AI 生成文案：跳过
-   * 2. 文件名"-"前面不是中文或包含数字：跳过
-   * 3. 整个文件名不含中文或包含数字：跳过
-   */
-  function shouldUseAI(videoName, autoGenerate) {
-    if (!autoGenerate) return false;
-    const nameWithoutExt = String(videoName || '').replace(/\.[^/.]+$/, '');
-    if (nameWithoutExt.includes('-')) {
-      const partBeforeDash = nameWithoutExt.split('-')[0];
-      if (!hasChinese(partBeforeDash) || /\d/.test(partBeforeDash)) return false;
-    } else {
-      if (!hasChinese(nameWithoutExt) || /\d/.test(nameWithoutExt)) return false;
+  // 保留换行、空格和 #。仅在抖音原有的星图任务分支使用单独的默认话题。
+  function topicText(settings, hasStarTask = false) {
+    if (settings?.customTopicsEnabled === true) {
+      const text = settings.customTopics;
+      if (typeof text !== 'string' || !text.trim()) throw new Error('请填写自定义话题或关闭开关');
+      return text;
     }
-    return true;
+    return hasStarTask ? '#抖音小游戏' : '#动画 #奇葩游戏 #游戏视频 #小游戏 #休闲游戏';
   }
 
   /**
@@ -112,10 +99,9 @@
 
   return {
     MIME_BY_EXT,
-    hasChinese,
     parseTaskFromName,
     parseWeixinVideoName,
-    shouldUseAI,
+    topicText,
     calculateScheduledTime,
     waitSecondsForFileSize,
     mimeForName

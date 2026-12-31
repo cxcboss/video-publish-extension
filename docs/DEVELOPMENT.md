@@ -7,7 +7,7 @@
 ```
 ├── chrome-extension/          # Chrome 扩展（核心）
 │   ├── manifest.json          # 扩展配置 + 版本号（主版本来源）
-│   ├── background/            # MV3 Service Worker：发布流程编排、AI 调用、超时重试、状态持久化
+│   ├── background/            # MV3 Service Worker：发布流程编排、超时重试、状态持久化
 │   ├── content/               # 页面自动化脚本（douyin.js / weixin.js）
 │   ├── shared/pure.js         # 三端共用纯函数（命名解析/定时计算/上传等待，UMD 模式）
 │   ├── popup/                 # 侧边栏 UI（发布控制面板）
@@ -95,7 +95,7 @@ MV3 Service Worker 无事件 30 秒后可能被回收，内存态全部丢失。
 - 消息协议新增 action 时，同时更新 background 的 `onMessage` 与发送方
 - 用户可控文本（视频文件名/目录名）进入 `innerHTML` / `onclick` 前必须转义
 - 内容脚本与 background 之间的完成信号必须携带 `videoIndex` 供校验
-- 不引入外部依赖；扩展内 AI 调用直接在 background 实现（多 Provider 配置见 `getAIProviderConfig`）
+- 扩展不引入外部依赖。默认和自定义话题由共享函数 `VPEPure.topicText()` 生成。
 - 可复用的纯逻辑（命名解析、定时计算、上传等待）放入 `shared/pure.js` 并补测试，
   content script 通过 `VPEPure` 全局对象使用，background 通过 `importScripts` 使用
 - 平台改版应急：优先通过 `storage.local.selectorOverrides` 覆盖选择器，再考虑改代码

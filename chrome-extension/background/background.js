@@ -30,6 +30,12 @@ const STAGE_CLICKED_OR_AFTER = ['clicked', 'verifying', 'done', 'failed'];
 
 let _doneLock = false;
 let _finishCalled = false;
+let stopping = null;
+
+// 每次开始都创建独立的状态对象，旧任务在异步返回后不得操作新队列。
+function isCurrent(run, tabId) {
+  return publishState === run && run.isPublishing && (tabId === undefined || run.targetTabId === tabId);
+}
 let debuggerTargets = new Map();
 
 // ========== 状态持久化（MV3 Service Worker 防休眠丢失） ==========
@@ -43,6 +49,7 @@ async function persistState() {
         videoPath: publishState.videoPath,
         currentIndex: publishState.currentIndex,
         targetTabId: publishState.targetTabId,
+        closingTabId: publishState.closingTabId,
         platform: publishState.platform,
         commandSent: publishState.commandSent,
         scheduledTime: publishState.scheduledTime,
@@ -107,12 +114,13 @@ async function saveLastQueue(videoPath, videos) {
   } catch (_) {}
 }
 
-async function updateLastQueueStatus(videoName, status) {
+async function updateLastQueueStatus(videoName, status, review = false) {
   try {
     const data = await chrome.storage.local.get(LAST_QUEUE_KEY);
     const q = data[LAST_QUEUE_KEY];
     if (!q) return;
     q.statuses[videoName] = status;
+    if (review) q.needsReview = videoName;
     await chrome.storage.local.set({ [LAST_QUEUE_KEY]: q });
   } catch (_) {}
 }
@@ -140,9 +148,14 @@ async function serverBaseUrl() {
 // ========== 调试器 ==========
 
 async function attachDebugger(tabId) {
+  const run = publishState;
   if (debuggerTargets.has(tabId)) return true;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
+    if (!isCurrent(run, tabId)) {
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      return false;
+    }
     if (publishState.platform === 'weixin') {
       await chrome.debugger.sendCommand({ tabId }, 'Fetch.enable', {
         patterns: [{ urlPattern: '*channels.weixin.qq.com*/post_create*', requestStage: 'Request' }]
@@ -155,12 +168,16 @@ async function attachDebugger(tabId) {
         ]
       });
     }
+    if (!isCurrent(run, tabId)) {
+      await chrome.debugger.detach({ tabId }).catch(() => {});
+      return false;
+    }
     debuggerTargets.set(tabId, true);
     publishState.debuggerAttached = true;
     return true;
   } catch (e) {
     // SW 重启后标签页可能仍处于已 attach 状态，此时视为已附加
-    if (String(e?.message || '').includes('already attached')) {
+    if (isCurrent(run, tabId) && String(e?.message || '').includes('already attached')) {
       debuggerTargets.set(tabId, true);
       publishState.debuggerAttached = true;
       return true;
@@ -232,10 +249,13 @@ function clearNextVideoSchedule() {
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (!publishState.isPublishing) return;
   if (alarm.name === TIMEOUT_ALARM) {
+    if (!publishState.timeoutDeadline || alarm.scheduledTime < publishState.timeoutDeadline) return;
     publishState.timeoutDeadline = null;
     handlePublishTimeout().catch(e => console.error('[BG] 超时处理异常:', e));
   } else if (alarm.name === NEXT_ALARM) {
+    if (!publishState.nextVideoDeadline || alarm.scheduledTime < publishState.nextVideoDeadline) return;
     publishState.nextVideoDeadline = null;
     if (publishState.isPublishing) publishNextVideo().catch(e => console.error('[BG] 下一视频推进异常:', e));
   }
@@ -244,18 +264,32 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ========== 消息处理 ==========
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // 旧页面的阶段和结果可能在用户停止并重新开始后才送达。
+  if (sender.tab && sender.tab.id !== publishState.targetTabId &&
+      ['publishStage', 'douyinPublishDone', 'weixinPublishDone', 'setExpectedTimestamp'].includes(message.action)) {
+    sendResponse({ ignored: true });
+    return;
+  }
   switch (message.action) {
+    case 'waitForStep':
+      // 隐藏页面的短定时器可能被合并。仅为本次任务的页面等待，不改变平台的计时器。
+      if (!isCurrent(publishState, sender.tab?.id) || !sender.tab ||
+          !Number.isFinite(message.ms) || message.ms < 0 || message.ms > 5000) {
+        sendResponse(false);
+        return;
+      }
+      sleep(message.ms).then(() => sendResponse(isCurrent(publishState, sender.tab.id)));
+      return true;
     case 'startPublishFlow':
       handleStartPublishFlow(message)
         .then(() => sendResponse({ success: true }))
         .catch(e => sendResponse({ success: false, error: e.message }));
       return true;
-    case 'generateContent':
-      generateAIContent(message.videoName, message.settings)
-        .then(r => sendResponse(r)).catch(e => sendResponse({ topics: [], description: '', error: e.message }));
-      return true;
     case 'getPublishState': sendResponse(publishState); break;
-    case 'stopPublish': stopPublishCompletely(); sendResponse({ success: true }); break;
+    case 'stopPublish':
+      if (!stopping) stopping = stopPublishCompletely().finally(() => { stopping = null; });
+      stopping.then(sendResponse).catch(() => sendResponse({ success: false }));
+      return true;
     case 'ping': sendResponse({ ready: true, state: publishState }); break;
     case 'getScheduledTime':
       sendResponse({ scheduledTime: calculateScheduledTime(message.videoIndex, message.firstVideoScheduled) });
@@ -264,10 +298,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       publishState.expectedTimestamp = message.timestamp;
       sendResponse({ success: true });
       break;
-    case 'testAI':
-      testAIConnection(message.provider, message.apiKey, message.model)
-        .then(r => sendResponse(r)).catch(e => sendResponse({ success: false, error: e.message }));
-      return true;
     case 'douyinPublishDone':
       handlePublishCompleted(message).catch(() => {});
       sendResponse({ success: true });
@@ -321,29 +351,54 @@ async function handleStageUpdate(message) {
 
 // ========== 发布控制 ==========
 
-function stopPublishCompletely() {
-  publishState.isPublishing = false;
+async function stopPublishCompletely() {
+  if (!publishState.isPublishing && !publishState.finishing) await restoreReady;
+  const run = publishState;
+  if (!run.isPublishing && !run.finishing) return { success: true };
+  const tabId = run.targetTabId;
+  const video = run.videos[run.currentIndex];
+  // 先同步关闭所有推进通道。等待下一条时没有正在上传的视频。
+  const inProgress = run.isPublishing && video && (tabId || run.attempting);
+  let submitted = run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(run.stage);
+  run.isPublishing = false;
+  run.stopped = true;
   _doneLock = false;
-  _finishCalled = false;
   clearPublishTimeout();
   clearNextVideoSchedule();
-  if (publishState.nextVideoTimer) { clearTimeout(publishState.nextVideoTimer); publishState.nextVideoTimer = null; }
-  if (publishState.targetTabId) {
-    detachDebugger(publishState.targetTabId);
-    chrome.tabs.remove(publishState.targetTabId).catch(() => {});
-    publishState.targetTabId = null;
+  cancelWaits();
+  if (run.nextVideoTimer) clearTimeout(run.nextVideoTimer);
+  const cleanup = [clearSkipNames(), clearPersistedState(), setAbortFlag()];
+  if (run.closingTabId) cleanup.push(chrome.tabs.remove(run.closingTabId).catch(() => {}));
+  run.closingTabId = null;
+  if (tabId) {
+    // 中止信号、注销调试器、关闭发布页并行发出，不能等页面回应后再关闭。
+    cleanup.push(chrome.tabs.sendMessage(tabId, { action: 'abortPublish', force: true })
+      .then(r => { if (r?.clicked) submitted = true; }).catch(() => {}));
+    cleanup.push(detachDebugger(tabId), chrome.tabs.remove(tabId).catch(() => {}));
   }
-  publishState.debuggerAttached = false;
-  publishState.commandSent = false;
-  publishState.stage = 'idle';
-  publishState.clickedPublish = false;
-  publishState.verifyWaited = false;
-  clearSkipNames();
-  clearAbortFlag();
-  clearPersistedState();
+  run.targetTabId = null;
+  run.debuggerAttached = run.commandSent = false;
+  run.stage = 'idle';
+  run.clickedPublish = run.verifyWaited = false;
+  await Promise.all(cleanup);
+  if (inProgress) {
+    run.publishRecords.push({
+      videoName: video.name, videoPath: run.videoPath || '', platform: run.platform,
+      publishTime: new Date().toISOString(), status: 'unpublished',
+      error: '',
+      scheduled: false
+    });
+    await updateLastQueueStatus(video.name, 'unpublished', submitted);
+  }
+  // 正常完成才会批量写入历史。停止时仅保存已产生的记录，不打开历史页。
+  if (!run.finishing) for (const record of run.publishRecords) await savePublishRecord(record);
+  return { success: true, submitted, unpublished: inProgress ? video.name : null,
+    completed: run.publishRecords.filter(r => r.status === 'success').map(r => r.videoName) };
 }
 
 async function handleStartPublishFlow(message) {
+  if (stopping) await stopping;
+  if (publishState.isPublishing) throw new Error('已有发布任务正在运行');
   let t = null;
   if (message.settings.scheduledPublish && message.settings.scheduleTime) {
     t = message.settings.scheduleTime.replace('T', ' ');
@@ -362,14 +417,16 @@ async function handleStartPublishFlow(message) {
   };
   _doneLock = false;
   _finishCalled = false;
-  await clearSkipNames();
-  await clearAbortFlag();
-  await saveLastQueue(message.videoPath, message.videos);
+  const run = publishState;
+  await Promise.all([clearSkipNames(), clearAbortFlag(), saveLastQueue(message.videoPath, message.videos)]);
+  if (!isCurrent(run)) return;
   await persistState();
+  if (!isCurrent(run)) return;
   console.log('[BG] 开始发布，共', message.videos.length, '个');
   try {
     await publishNextVideo();
   } catch (e) {
+    if (!isCurrent(run)) return;
     // #20: 流程启动/推进异常时清理状态，避免 isPublishing 永久卡死
     console.error('[BG] 发布流程异常终止:', e);
     publishState.isPublishing = false;
@@ -396,7 +453,9 @@ async function handleStartPublishFlow(message) {
 async function publishNextVideo() {
   if (!publishState.isPublishing) return;
 
+  const run = publishState;
   const skipNames = await getSkipNames();
+  if (!isCurrent(run)) return;
 
   // 跳过所有被标记的视频（不修改数组，不调整 currentIndex 以外的状态）
   while (publishState.currentIndex < publishState.videos.length &&
@@ -417,6 +476,7 @@ async function publishNextVideo() {
   _doneLock = false;
   publishState.publishStartTime = Date.now();
   await clearAbortFlag();
+  if (!isCurrent(run)) return;
   const video = publishState.videos[publishState.currentIndex];
   console.log('[BG] 发布:', publishState.currentIndex, video.name);
   sendProgress(`发布中: ${video.name}`, 'publishing', publishState.currentIndex, publishState.videos.length);
@@ -436,13 +496,21 @@ async function publishNextVideo() {
     publishState.targetTabId = null;
   }
 
+  run.attempting = true;
   const tab = await chrome.tabs.create({ url });
+  if (!isCurrent(run)) {
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    return;
+  }
+  run.attempting = false;
   publishState.targetTabId = tab.id;
+  // 只保护插件新建的发布页，不切换用户窗口，也不改变全局节能选项。
+  chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
 
   const needDbg = publishState.platform === 'douyin' || (publishState.platform === 'weixin' &&
     (publishState.settings.scheduledPublish || publishState.videos.length > 1));
   if (needDbg) await attachDebugger(tab.id);
-  startPublishTimeout();
+  if (isCurrent(run, tab.id)) startPublishTimeout();
 }
 
 // ========== 超时重试（重试重构：按阶段分流） ==========
@@ -452,6 +520,7 @@ function getTimeoutMs() { return (parseInt(publishState.settings?.timeoutSeconds
 async function handlePublishTimeout() {
   if (!publishState.isPublishing || !publishState.targetTabId) return;
 
+  const run = publishState;
   // ★ 立即锁定，防止 done 处理器并发执行导致重复发布
   if (_doneLock) return;
   _doneLock = true;
@@ -489,6 +558,7 @@ async function handlePublishTimeout() {
     publishState.verifyWaited = false;
     await persistState();
     await sleep(2000);
+    if (!isCurrent(run)) return;
     _doneLock = false;
     if (publishState.isPublishing) await publishNextVideo();
     return;
@@ -514,18 +584,22 @@ async function handlePublishTimeout() {
   }
 
   await setAbortFlag();
+  if (!isCurrent(run, tabId)) return;
 
   // 等待一小段时间让内容脚本处理 abort
   await sleep(300);
+  if (!isCurrent(run, tabId)) return;
 
   // 关闭标签页并清理
   if (tabId) { try { await chrome.tabs.remove(tabId); } catch (_) {} }
   detachDebugger(tabId);
   // 确认标签页真正关闭，防止残留内容脚本继续执行旧流程
   for (let i = 0; i < 10; i++) {
+    if (!isCurrent(run, tabId)) return;
     try { await chrome.tabs.get(tabId); } catch (_) { break; }
     await sleep(200);
   }
+  if (!isCurrent(run, tabId)) return;
   publishState.targetTabId = null;
   publishState.debuggerAttached = false;
   publishState.commandSent = false;
@@ -536,6 +610,7 @@ async function handlePublishTimeout() {
     sendProgress(`超时重试 (${retries + 1}/${max})`, 'publishing', idx, publishState.videos.length);
     await persistState();
     await sleep(1000);
+    if (!isCurrent(run)) return;
     _doneLock = false;
     if (publishState.isPublishing) await publishNextVideo();
   } else {
@@ -554,6 +629,7 @@ async function handlePublishTimeout() {
     publishState.currentIndex++;
     await persistState();
     await sleep(2000);
+    if (!isCurrent(run)) return;
     _doneLock = false;
     if (publishState.isPublishing) await publishNextVideo();
   }
@@ -571,17 +647,20 @@ async function finishAllPublish() {
   clearAbortFlag();
   clearPublishTimeout();
   clearNextVideoSchedule();
-  await markLastQueueFinished();
-  if (publishState.targetTabId) {
-    detachDebugger(publishState.targetTabId);
+  const run = publishState;
+  const tabId = run.targetTabId;
+  run.finishing = true;
+  await Promise.all([markLastQueueFinished(), clearPersistedState()]);
+  if (tabId && !run.stopped) {
+    detachDebugger(tabId);
     await sleep(3000);
-    chrome.tabs.remove(publishState.targetTabId).catch(() => {});
-    publishState.targetTabId = null;
+    if (!run.stopped) chrome.tabs.remove(tabId).catch(() => {});
+    run.targetTabId = null;
   }
-  for (const r of publishState.publishRecords) await savePublishRecord(r);
-  clearPersistedState();
+  for (const r of run.publishRecords) await savePublishRecord(r);
   const base = await serverBaseUrl();
-  chrome.tabs.create({ url: `${base}/` });
+  run.finishing = false;
+  if (!run.stopped && publishState === run) chrome.tabs.create({ url: `${base}/` });
 }
 
 // ========== 标签页监听 ==========
@@ -593,6 +672,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (needDbg && !publishState.debuggerAttached && (changeInfo.status === 'loading' || changeInfo.status === 'complete')) {
     await attachDebugger(tabId);
   }
+  if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
   if (changeInfo.status === 'complete') {
     if (publishState.platform === 'weixin') {
       if (tab.url && tab.url.includes('/platform/post/list')) { await handleVideoPublishDone(); return; }
@@ -614,6 +694,7 @@ async function handlePublishCompleted(message) {
   _doneLock = true;
   clearPublishTimeout();
   const idx = publishState.currentIndex;
+  const run = publishState;
   const status = message.status || (message.success === false ? 'failed' : 'success');
   const videoName = message.videoName || publishState.videos[idx]?.name || '未知视频';
 
@@ -630,6 +711,7 @@ async function handlePublishCompleted(message) {
       // 失败时内容脚本已退出，残留标签页由 publishNextVideo 清理并重开
       await persistState();
       await sleep(1500);
+      if (!isCurrent(run)) return;
       _doneLock = false;
       if (publishState.isPublishing) await publishNextVideo();
       return;
@@ -653,7 +735,13 @@ async function handlePublishCompleted(message) {
   publishState.currentIndex++; publishState.debuggerAttached = false; publishState.commandSent = false;
   if (publishState.currentIndex < publishState.videos.length) {
     const old = publishState.targetTabId; publishState.targetTabId = null;
-    if (old) setTimeout(() => chrome.tabs.remove(old).catch(() => {}), 3000);
+    if (old) {
+      run.closingTabId = old;
+      sleep(3000).then(() => {
+        if (!run.stopped && run.closingTabId === old) chrome.tabs.remove(old).catch(() => {});
+        run.closingTabId = null;
+      });
+    }
     scheduleNextVideo(8000);
     await persistState();
   } else { await finishAllPublish(); }
@@ -673,17 +761,19 @@ async function handleVideoPublishDone() {
 // ========== 发布命令 ==========
 
 async function sendPublishCommand(tabId) {
-  if (publishState.commandSent || !publishState.isPublishing) return;
+  const run = publishState;
+  if (run.commandSent || !isCurrent(run, tabId)) return;
   let best = null, max = 0;
   for (let i = 0; i < 15; i++) {
-    if (!publishState.isPublishing) return;
+    if (!isCurrent(run, tabId)) return;
     try {
       const r = await chrome.tabs.sendMessage(tabId, { action: 'ping' });
       if (r?.ready) { const c = r.elementCount || 0; if (c > max) { max = c; best = r; } if (c > 50) break; }
     } catch (_) {}
     await sleep(1000);
   }
-  if (!best || max < 10 || !publishState.isPublishing) {
+  if (!isCurrent(run, tabId) || run.commandSent) return;
+  if (!best || max < 10) {
     console.log('[BG] 内容脚本未就绪，等待超时重试...');
     publishState.commandSent = false;
     return;
@@ -697,7 +787,7 @@ async function sendPublishCommand(tabId) {
       videoPath: publishState.videoPath, videoIndex: publishState.currentIndex, totalVideos: publishState.totalVideos
     });
     // 内容脚本明确报错（如找不到上传入口）→ 立即处理失败（含自动重试），不用等超时
-    if (r && r.success === false && publishState.isPublishing && publishState.currentIndex === videoIndexForCommand) {
+    if (r && r.success === false && isCurrent(run, tabId) && publishState.currentIndex === videoIndexForCommand) {
       console.error('[BG] 内容脚本发布失败:', r.error);
       await handlePublishCompleted({
         videoName: video.name, videoPath: publishState.videoPath || '',
@@ -706,6 +796,7 @@ async function sendPublishCommand(tabId) {
       });
     }
   } catch (e) {
+    if (!isCurrent(run, tabId)) return;
     console.error('[BG] 发送发布命令失败:', e.message, '等待超时重试...');
     publishState.commandSent = false;
   }
@@ -726,43 +817,17 @@ function sendProgress(step, detail, current, total, done) {
   }).catch(() => {});
 }
 
-// ========== AI ==========
-
-function getAIProviderConfig(provider, apiKey, model, prompt) {
-  const c = {
-    mimo: { url: 'https://api.xiaomimimo.com/v1/chat/completions', headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: { model: model || 'mimo-v2.5', messages: [{ role: 'user', content: prompt }], temperature: 0.7 }, extract: d => d.choices?.[0]?.message?.content || d.choices?.[0]?.message?.reasoning_content || '' },
-    openai: { url: 'https://api.openai.com/v1/chat/completions', headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: { model: model || 'gpt-4o-mini', messages: [{ role: 'user', content: prompt }], temperature: 0.7 }, extract: d => d.choices?.[0]?.message?.content || '' },
-    gemini: { url: `https://generativelanguage.googleapis.com/v1beta/models/${model || 'gemini-2.0-flash'}:generateContent?key=${apiKey}`, headers: { 'Content-Type': 'application/json' }, body: { contents: [{ parts: [{ text: prompt }] }] }, extract: d => d.candidates?.[0]?.content?.parts?.[0]?.text || '' },
-    doubao: { url: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions', headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: { model: model || 'doubao-seed-2-0-mini-260215', messages: [{ role: 'user', content: prompt }], temperature: 0.7 }, extract: d => d.choices?.[0]?.message?.content || '' },
-    deepseek: { url: 'https://api.deepseek.com/v1/chat/completions', headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: { model: model || 'deepseek-chat', messages: [{ role: 'user', content: prompt }], temperature: 0.7 }, extract: d => d.choices?.[0]?.message?.content || '' }
-  };
-  return c[provider] || null;
+const waits = new Map();
+function sleep(ms) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { waits.delete(timer); resolve(); }, ms);
+    waits.set(timer, resolve);
+  });
 }
-
-async function callAIApi(provider, apiKey, model, prompt) {
-  const config = getAIProviderConfig(provider, apiKey, model, prompt);
-  if (!config) throw new Error(`Unknown provider: ${provider}`);
-  const response = await fetch(config.url, { method: 'POST', headers: config.headers, body: JSON.stringify(config.body) });
-  if (!response.ok) { const e = await response.text().catch(() => ''); throw new Error(`HTTP ${response.status}: ${e.substring(0, 200)}`); }
-  const data = await response.json();
-  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-  return config.extract(data);
+function cancelWaits() {
+  for (const [timer, resolve] of waits) { clearTimeout(timer); resolve(); }
+  waits.clear();
 }
-
-async function testAIConnection(provider, apiKey, model) {
-  try { const r = await callAIApi(provider, apiKey, model, '回复"OK"两个字即可。'); return r ? { success: true, reply: r.trim() } : { success: false, error: 'AI 返回为空' }; } catch (e) { return { success: false, error: e.message }; }
-}
-
-async function generateAIContent(videoName, settings) {
-  const prompt = `你是短视频文案专家。根据以下视频内容生成发布内容。\n\n视频内容：${settings.videoContent || videoName}\n\n严格按以下JSON格式返回：\n{"description":"30字以内吸引人的文案","topics":["#话题1","#话题2","#话题3"]}\n\n注意：topics 最多5个，每个以#开头。`;
-  try {
-    const text = await callAIApi(settings.aiProvider, settings.aiKey, settings.aiModel, prompt);
-    if (text) { try { const m = text.match(/\{[\s\S]*\}/); if (m) { const p = JSON.parse(m[0]); return { topics: (p.topics || p.tags || []).slice(0, 5), description: p.description || p.desc || '' }; } } catch (_) {} return { topics: (text.match(/#[一-龥\w]+/g) || []).slice(0, 5), description: text.split('\n').map(l => l.trim()).filter(l => l && !l.includes('#') && l.length > 10).slice(0, 3).join(' ').substring(0, 200) }; }
-    return { topics: [], description: '', error: 'AI返回为空' };
-  } catch (error) { return { topics: [], description: '', error: error.message }; }
-}
-
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 // 定时时间计算委托给共享纯函数（可单测）
 function calculateScheduledTime(videoIndex, firstVideoScheduled = false) {
@@ -773,7 +838,9 @@ function calculateScheduledTime(videoIndex, firstVideoScheduled = false) {
 async function savePublishRecord(record) {
   try {
     const base = await serverBaseUrl();
-    await fetch(`${base}/api/publish-record`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record) });
+    // 旧服务会把陌生状态当成成功。用它能识别的状态传输，新服务单独保存为未发布。
+    const payload = record.status === 'unpublished' ? { ...record, status: 'unknown', stopped: true } : record;
+    await fetch(`${base}/api/publish-record`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   } catch (_) {}
 }
 
@@ -781,9 +848,11 @@ async function savePublishRecord(record) {
 // MV3 的 Service Worker 在无事件 30 秒后可能被回收，内存态全部丢失。
 // 每次唤醒（重启）时从 chrome.storage.session 恢复发布状态并重建定时器。
 
-(async function restorePublishState() {
+const restoreReady = (async function restorePublishState() {
   try {
+    const initial = publishState;
     const data = await chrome.storage.session.get(PERSIST_KEY);
+    if (initial !== publishState) return;
     const s = data[PERSIST_KEY];
     if (!s || !s.isPublishing) return;
 
@@ -799,17 +868,20 @@ async function savePublishRecord(record) {
     _doneLock = false;
     _finishCalled = false;
 
+    const run = publishState;
     // 校验目标标签页是否仍存在
     if (s.targetTabId) {
       try {
         await chrome.tabs.get(s.targetTabId);
       } catch (_) {
+        if (!isCurrent(run)) return;
         publishState.targetTabId = null;
         publishState.commandSent = false;
         publishState.debuggerAttached = false;
       }
     }
 
+    if (!isCurrent(run)) return;
     // 重建定时器：有标签页在跑 → 重建超时定时器；无标签页且队列未完 → 重建推进定时器
     if (publishState.targetTabId) {
       if (publishState.timeoutDeadline) {

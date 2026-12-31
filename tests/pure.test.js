@@ -23,14 +23,26 @@ test('parseWeixinVideoName: 活动名与原创标记', () => {
   assert.deepStrictEqual(P.parseWeixinVideoName('普通视频.mp4'), { activityName: null, isOriginal: false });
 });
 
-test('shouldUseAI: 规则判断', () => {
-  assert.strictEqual(P.shouldUseAI('游戏-好玩.mp4', true), true);      // 中文前缀 → AI
-  assert.strictEqual(P.shouldUseAI('123-xxx.mp4', true), false);      // 数字前缀 → 跳过
-  assert.strictEqual(P.shouldUseAI('abc-xxx.mp4', true), false);      // 非中文前缀 → 跳过
-  assert.strictEqual(P.shouldUseAI('好玩视频.mp4', true), true);      // 纯中文无横杠 → AI
-  assert.strictEqual(P.shouldUseAI('好玩2.mp4', true), false);        // 含数字 → 跳过
-  assert.strictEqual(P.shouldUseAI('abc.mp4', true), false);          // 无中文 → 跳过
-  assert.strictEqual(P.shouldUseAI('游戏-好玩.mp4', false), false);   // 未开 AI → 跳过
+test('旧队列和已关闭的自定义话题沿用五个默认话题，星图任务单独处理', () => {
+  const normal = '#动画 #奇葩游戏 #游戏视频 #小游戏 #休闲游戏';
+  for (const settings of [undefined, {}, { customTopicsEnabled: false, customTopics: '#旧输入' }]) {
+    assert.strictEqual(P.topicText(settings), normal);
+    assert.strictEqual(P.topicText(settings, true), '#抖音小游戏');
+  }
+});
+
+test('自定义话题原样替换，保留换行、空格、符号和普通文字', () => {
+  for (const customTopics of ['#自定义  #两个话题', '内容不带井号', '今天玩什么？\n#游戏 <测试> 🎮']) {
+    const settings = { customTopicsEnabled: true, customTopics };
+    assert.strictEqual(P.topicText(settings), customTopics);
+    assert.strictEqual(P.topicText(settings, true), customTopics);
+  }
+});
+
+test('自定义话题为空时不自动改发默认话题', () => {
+  for (const customTopics of ['', '  \n ', null, undefined]) {
+    assert.throws(() => P.topicText({ customTopicsEnabled: true, customTopics }), /请填写自定义话题/);
+  }
 });
 
 test('calculateScheduledTime: 有基准时间时首个视频使用基准时间', () => {

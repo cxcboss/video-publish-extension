@@ -37,6 +37,7 @@ jobs:
         shell: bash
         run: |
           release=win_app/build/windows/x64/runner/Release
+          git -c core.autocrlf=false archive HEAD:chrome-extension | tar -x -C "$release/data/flutter_assets/assets/chrome-extension"
           bash scripts/package-runtime.sh "$release" "$release/data/flutter_assets/assets/local-server"
       - name: Build and test Windows installer
         run: ./scripts/package-windows.ps1

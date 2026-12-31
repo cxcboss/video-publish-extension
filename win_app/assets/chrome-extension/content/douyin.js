@@ -4,11 +4,8 @@
  * 负责在抖音创作者平台 (creator.douyin.com) 自动发布视频：
  * 1. 接收 background 的发布命令
  * 2. 上传视频文件（DataTransfer API 注入 input[type="file"]）
- * 3. AI 生成文案和话题（可选，与上传并行）
- * 4. 填写描述、话题、定时发布、星图任务等表单
- * 5. 点击发布按钮，通知 background 发布结果
- *
- * 发布流程：页面加载 → 上传视频 → 并行AI生成 → 填写表单 → 点击发布
+ * 3. 填写话题、定时发布、星图任务等表单
+ * 4. 点击发布按钮，通知 background 发布结果
  *
  * 关键技术点：
  * - React 合成事件系统：原生 .click() 无法触发 React onClick，必须用 reactClick()
@@ -19,7 +16,6 @@
 class DouyinPublisher {
   constructor() {
     this.isReady = false;
-    this.defaultTopics = ['#动画', '#奇葩游戏', '#游戏视频', '#小游戏', '#休闲游戏'];
     this.aborted = false;
     this.abortCheckInterval = null;
     this.overrides = {}; // 平台改版应急：storage.selectorOverrides.douyin 覆盖默认选择器
@@ -70,6 +66,12 @@ class DouyinPublisher {
         return true;
       }
       if (message.action === 'abortPublish') {
+        if (message.force) {
+          this.aborted = true;
+          this.stopAbortCheck();
+          sendResponse({ aborted: true, clicked: this.clickedPublish });
+          return;
+        }
         if (this.clickedPublish) {
           console.log('[抖音发布助手] 已点击发布，拒绝中止');
           sendResponse({ aborted: false, clicked: true });
@@ -150,13 +152,6 @@ class DouyinPublisher {
     uploadInput.files = dataTransfer.files;
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
 
-    // 并行启动 AI 生成（不阻塞上传等待）
-    let aiPromise = null;
-    if (settings.autoGenerate) {
-      this.notifyProgress('AI 生成文案中...', idx, totalVideos);
-      aiPromise = this.generateAIContent(video.name, settings);
-    }
-
     // 轮询等待上传完成（按视频大小自适应，超时则继续填写表单）
     this.notifyProgress('等待视频处理...', idx, totalVideos);
     const uploadOk = await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size));
@@ -185,38 +180,17 @@ class DouyinPublisher {
       if (this.aborted) return;
     }
 
-    // 步骤5: 获取 AI 结果
-    let aiContent = { topics: [], description: '' };
-    if (settings.autoGenerate && aiPromise) {
-      try { aiContent = await aiPromise; } catch (e) { step(`AI 生成失败: ${e.message}`); }
-    }
-    if (this.aborted) return;
-
-    // 步骤6: 填写描述
+    // 步骤5: 沿用原话题输入框及主编辑器兜底。
     this.reportStage('filling', videoIndex);
-    if (settings.autoGenerate && aiContent.description) {
-      this.notifyProgress('填写描述文案...', idx, totalVideos);
-      let descOk = await this.fillDescription(aiContent.description);
-      if (!descOk) { await this.delay(500); descOk = await this.fillDescription(aiContent.description); }
-      if (!descOk) step('描述填写失败');
+    const topicText = VPEPure.topicText(settings, !!taskInfo);
+    this.notifyProgress('填写话题标签...', idx, totalVideos);
+    if (!await this.fillTopics(topicText)) {
+      await this.delay(500);
+      const filled = await this.fillTopics(topicText);
+      if (!filled && settings.customTopicsEnabled) throw new Error('未找到自定义话题输入框');
     }
 
-    // 步骤7: 填写话题
-    let topicsToFill = [];
-    if (settings.autoGenerate && aiContent.topics?.length > 0) {
-      topicsToFill = aiContent.topics.slice(0, 5);
-    } else if (taskInfo) {
-      topicsToFill = ['#抖音小游戏']; // 有星图任务但无AI → 固定话题
-    } else {
-      topicsToFill = this.defaultTopics; // 无任务无AI → 默认话题
-    }
-    if (topicsToFill.length > 0) {
-      this.notifyProgress('填写话题标签...', idx, totalVideos);
-      let topicOk = await this.fillTopics(topicsToFill);
-      if (!topicOk) { await this.delay(500); topicOk = await this.fillTopics(topicsToFill); }
-    }
-
-    // 步骤8: 点击发布
+    // 步骤6: 点击发布
     await this.delay(500);
     if (this.aborted) return;
     this.notifyProgress('点击发布...', idx, totalVideos);
@@ -227,13 +201,13 @@ class DouyinPublisher {
     this.clickedPublish = true;
     this.reportStage('clicked', videoIndex);
 
-    // 步骤8.5: #3 验证发布结果（轮询检测成功/失败信号，最多 60 秒）
+    // 步骤6.5: #3 验证发布结果（轮询检测成功/失败信号，最多 60 秒）
     this.notifyProgress('验证发布结果...', idx, totalVideos);
     this.reportStage('verifying', videoIndex);
     const verifyResult = await this.verifyPublishResult();
     step(`发布验证: ${verifyResult.success ? '成功' : '失败'} ${verifyResult.error}`);
 
-    // 步骤9: 通知 background 保存发布记录（带 videoIndex 供后台校验）
+    // 步骤7: 通知 background 保存发布记录（带 videoIndex 供后台校验）
     await this.delay(1000);
     const status = verifyResult.success ? 'success' : (verifyResult.unknown ? 'unknown' : 'failed');
     this.reportPublishDone(videoIndex, video.name, {
@@ -305,26 +279,6 @@ class DouyinPublisher {
     }
   }
 
-  // ===== AI 内容生成 =====
-
-  async generateAIContent(videoName, settings) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({
-        action: 'generateContent',
-        videoName: videoName,
-        settings: settings
-      }, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve({ topics: [], description: '', error: chrome.runtime.lastError.message });
-        } else {
-          resolve(response || { topics: [], description: '' });
-        }
-      });
-    });
-  }
-
-  // ===== 描述填写 =====
-
   /**
    * 查找主编辑器：选面积最大的 contenteditable，排除话题/标签输入框
    */
@@ -345,30 +299,6 @@ class DouyinPublisher {
     }
     candidates.sort((a, b) => b.area - a.area);
     return candidates[0]?.el || null;
-  }
-
-  async fillDescription(description) {
-    const editor = this.findMainEditor();
-    if (editor) {
-      editor.focus();
-      await this.delay(100);
-      editor.click();
-      await this.delay(100);
-      editor.innerHTML = '';
-      document.execCommand('insertText', false, description);
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
-    }
-    const textareas = document.querySelectorAll('textarea');
-    for (const textarea of textareas) {
-      if (this.isElementVisible(textarea)) {
-        textarea.focus();
-        textarea.value = description;
-        textarea.dispatchEvent(new Event('input', { bubbles: true }));
-        return true;
-      }
-    }
-    return false;
   }
 
   // ===== 话题填写 =====
@@ -398,8 +328,7 @@ class DouyinPublisher {
     return null;
   }
 
-  async fillTopics(topics) {
-    const topicText = topics.map(t => t.startsWith('#') ? t : `#${t}`).join(' ');
+  async fillTopics(topicText) {
     const tagInput = this.findTagInput();
     if (tagInput) {
       tagInput.focus();
@@ -817,7 +746,12 @@ class DouyinPublisher {
     return true;
   }
 
-  delay(ms) {
+  async delay(ms) {
+    if (document.hidden && ms <= 5000) {
+      try {
+        if (await chrome.runtime.sendMessage({ action: 'waitForStep', ms })) return;
+      } catch (_) {}
+    }
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 }

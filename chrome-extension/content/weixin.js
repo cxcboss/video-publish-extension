@@ -5,14 +5,13 @@
  * 
  * 主要功能：
  * 1. 自动上传视频文件
- * 2. 自动填写描述和话题（支持AI生成）
+ * 2. 自动填写默认或自定义话题
  * 3. 自动选择活动（如果文件名包含"原创"则跳过）
  * 4. 自动设置定时发布
  * 5. 自动声明原创
  * 6. 自动点击发布
  * 
  * 关键规则：
- * - 文件名"-"前面不是中文或包含数字：跳过AI识别，使用默认话题
  * - 文件名包含"原创"：跳过活动选择
  * - 多视频发布：第二个及后续视频自动定时发布
  * 
@@ -23,8 +22,6 @@ class WeixinPublisher {
     this.isReady = false;
     this.isInIframe = window !== window.top;
     this.domReady = false;
-    this.defaultTopics = ['#动画', '#奇葩游戏', '#游戏视频', '#小游戏', '#休闲游戏'];
-    this.defaultDescription = '';
     this.overrides = {}; // 平台改版应急：storage.selectorOverrides.weixin 覆盖默认选择器
     this.init();
   }
@@ -32,10 +29,6 @@ class WeixinPublisher {
   randomDelay() {
     const ms = 300 + Math.floor(Math.random() * 221);
     return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-  hasChinese(text) {
-    return /[\u4e00-\u9fa5]/.test(text);
   }
 
   async serverBaseUrl() {
@@ -51,20 +44,6 @@ class WeixinPublisher {
       const data = await chrome.storage.local.get('selectorOverrides');
       this.overrides = (data.selectorOverrides && data.selectorOverrides.weixin) || {};
     } catch (_) { this.overrides = {}; }
-  }
-
-
-  /**
-   * 判断是否需要使用AI生成内容（规则见共享纯函数 VPEPure.shouldUseAI）
-   */
-  shouldUseAI(videoName, settings) {
-    if (!settings.autoGenerate) {
-      console.log('[视频号发布助手] 未勾选AI生成文案，跳过AI识别');
-      return false;
-    }
-    const use = VPEPure.shouldUseAI(videoName, true);
-    if (!use) console.log('[视频号发布助手] 文件名不符合AI识别规则，跳过AI识别:', videoName);
-    return use;
   }
 
   init() {
@@ -111,6 +90,12 @@ class WeixinPublisher {
       }
 
       if (message.action === 'abortPublish') {
+        if (message.force) {
+          this.aborted = true;
+          this.stopAbortCheck();
+          sendResponse({ aborted: true, clicked: this.clickedPublish });
+          return;
+        }
         if (this.clickedPublish) {
           console.log('[视频号发布助手] 已点击发布，拒绝中止');
           sendResponse({ aborted: false, clicked: true });
@@ -246,8 +231,8 @@ class WeixinPublisher {
    * 流程顺序（不可打乱）：
    * 1. 等待页面 DOM 加载完成
    * 2. 找到 file input 并上传视频文件
-   * 3. 等待视频上传完成（必须等待，不可缩短）
-   * 4. 并行：AI 生成文案（如果开启）
+   * 3. 注入文件并通知页面
+   * 4. 等待视频上传完成（必须等待，不可缩短）
    * 5. 填写描述文案 + 话题标签
    * 6. 设置位置为"不显示位置"
    * 7. 选择活动（如果文件名含"小游戏-xxx"）
@@ -263,7 +248,6 @@ class WeixinPublisher {
     step(`开始发布: ${video.name}`);
 
     const videoInfo = this.parseVideoName(video.name);
-    const useAI = this.shouldUseAI(video.name, settings);
 
     // ── 步骤1: 等待页面加载 ──
     step('等待页面加载...');
@@ -297,59 +281,25 @@ class WeixinPublisher {
     uploadInput.files = dataTransfer.files;
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
 
-    // 同时启动 AI 生成（后台并行，不阻塞）
-    let aiPromise = null;
-    if (useAI) {
-      step('AI 生成文案中（后台并行）...');
-      aiPromise = this.generateAIContent(video.name, settings);
-    }
-
     // ── 步骤4: 等待上传完成（按视频大小自适应，超时则继续填写表单） ──
     step('等待视频上传完成...');
     const uploadOk = await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size));
     if (!uploadOk) step('上传检测超时，继续填写表单...');
     if (this.aborted) return;
 
-    // ── 步骤5: 获取 AI 结果 ──
-    let aiContent = { topics: [], description: '' };
-    if (useAI && aiPromise) {
-      try {
-        aiContent = await aiPromise;
-        step(`AI 结果: 描述="${aiContent.description?.substring(0,30)}" 话题=${JSON.stringify(aiContent.topics)}`);
-      } catch (e) {
-        step(`AI 生成失败: ${e.message}`);
-      }
-    }
-    if (this.aborted) return;
-
-    // ── 步骤6-12: 填写表单并发布（公共方法，与 doUpload 共用） ──
     this.reportStage('filling', videoIndex);
-    await this.fillFormAfterUpload({ video, videoInfo, useAI, aiContent, settings, videoIndex, totalVideos });
+    await this.fillFormAfterUpload({ video, videoInfo, settings, videoIndex, totalVideos });
   }
 
   /**
    * #18: 公共填表发布流程（publishSingleVideo 与 doUpload 共用）
-   * 组装描述+话题 → 填写描述 → 设置位置 → 选择活动 → 声明原创 → 定时发布 → 点击发布
+   * 填写话题 → 设置位置 → 选择活动 → 声明原创 → 定时发布 → 点击发布
    */
-  async fillFormAfterUpload({ video, videoInfo, useAI, aiContent, settings, videoIndex, totalVideos }) {
+  async fillFormAfterUpload({ video, videoInfo, settings, videoIndex, totalVideos }) {
     const step = (msg) => console.log(`[视频号发布助手] [${videoIndex+1}/${totalVideos}] ${msg}`);
     const progress = (msg) => this.notifyProgress(msg, videoIndex + 1, totalVideos, 'publishing');
 
-    // ── 组装描述 + 话题 ──
-    let fullDescription = '';
-    let topics = [];
-
-    if (useAI && aiContent.description) {
-      fullDescription = aiContent.description;
-    }
-    if (useAI && aiContent.topics?.length > 0) {
-      topics = aiContent.topics.slice(0, 5);
-    } else {
-      topics = this.defaultTopics;
-    }
-
-    const topicText = topics.map(t => t.startsWith('#') ? t : `#${t}`).join(' ');
-    fullDescription = fullDescription ? fullDescription + ' ' + topicText : topicText;
+    const fullDescription = VPEPure.topicText(settings);
     if (this.aborted) return;
 
     // ── 填写描述（带重试） ──
@@ -363,6 +313,8 @@ class WeixinPublisher {
     }
     step(`描述填写${descOk ? '成功' : '失败'}`);
     if (this.aborted) return;
+
+    if (!descOk && settings.customTopicsEnabled) throw new Error('未找到自定义话题输入框');
 
     // ── 设置位置 ──
     step('设置位置...');
@@ -408,7 +360,7 @@ class WeixinPublisher {
     step('点击发布...');
     progress('点击发布...');
     if (this.aborted) return;
-    await this.clickPublish(video.name, videoIndex, totalVideos, topics, fullDescription, settings.scheduledPublish === true);
+    await this.clickPublish(video.name, videoIndex, totalVideos, settings.scheduledPublish === true);
     step('发布完成');
   }
 
@@ -541,7 +493,6 @@ class WeixinPublisher {
     console.log('[视频号发布助手] 开始上传视频');
     
     const videoInfo = this.parseVideoName(video.name);
-    const useAI = this.shouldUseAI(video.name, settings);
     
     const file = await this.getVideoFile(videoPath, video.name);
     if (!file) {
@@ -554,27 +505,14 @@ class WeixinPublisher {
     uploadInput.dispatchEvent(new Event('change', { bubbles: true }));
     this.reportStage('uploading', videoIndex, file.size);
 
-    let aiPromise = null;
-    if (useAI) {
-      aiPromise = this.generateAIContent(video.name, settings);
-    }
-
     // 按视频大小自适应等待上传完成（原固定 12 秒对大视频不适用）
     await this.waitForUploadComplete(VPEPure.waitSecondsForFileSize(file.size, 12));
     await this.delay(3000);
     if (this.aborted) return;
 
-    let aiContent = { topics: [], description: '' };
-    if (useAI && aiPromise) {
-      try {
-        aiContent = await aiPromise;
-      } catch (e) {}
-    }
-    if (this.aborted) return;
-
     // #18: 与 publishSingleVideo 共用填表发布流程
     this.reportStage('filling', videoIndex);
-    await this.fillFormAfterUpload({ video, videoInfo, useAI, aiContent, settings, videoIndex, totalVideos });
+    await this.fillFormAfterUpload({ video, videoInfo, settings, videoIndex, totalVideos });
   }
 
   async getVideoFile(videoPath, videoName) {
@@ -594,22 +532,6 @@ class WeixinPublisher {
       console.error('[视频号发布助手] 获取视频文件失败:', error);
       return null;
     }
-  }
-
-  async generateAIContent(videoName, settings) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({
-        action: 'generateContent',
-        videoName: videoName,
-        settings: settings
-      }, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve({ topics: [], description: '', error: chrome.runtime.lastError.message });
-        } else {
-          resolve(response || { topics: [], description: '' });
-        }
-      });
-    });
   }
 
   /**
@@ -1568,7 +1490,7 @@ class WeixinPublisher {
            element.offsetHeight > 0;
   }
 
-  async clickPublish(videoName, videoIndex, totalVideos, topics, description, scheduledFlag = false) {
+  async clickPublish(videoName, videoIndex, totalVideos, scheduledFlag = false) {
     console.log('[视频号发布助手] 查找发布按钮...');
     
     const p1Texts = this.overrides.publishButtonTextsP1 || ['发表', '发布'];
@@ -1619,6 +1541,7 @@ class WeixinPublisher {
       
       await this.delay(500);
       
+      if (this.aborted) return;
       btn.click();
       console.log('[视频号发布助手] 已点击发布按钮');
       
@@ -1742,7 +1665,12 @@ class WeixinPublisher {
     } catch (_) {}
   }
 
-  delay(ms) {
+  async delay(ms) {
+    if (document.hidden && ms <= 5000) {
+      try {
+        if (await chrome.runtime.sendMessage({ action: 'waitForStep', ms })) return;
+      } catch (_) {}
+    }
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 }

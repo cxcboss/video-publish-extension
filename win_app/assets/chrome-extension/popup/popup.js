@@ -51,7 +51,11 @@ class PopupController {
     document.getElementById('weixin-btn').addEventListener('click', () => this.selectPlatform('weixin'));
     document.getElementById('open-douyin').addEventListener('click', () => chrome.tabs.create({ url: 'https://creator.douyin.com/creator-micro/home' }));
     document.getElementById('open-weixin').addEventListener('click', () => chrome.tabs.create({ url: 'https://channels.weixin.qq.com/platform' }));
-    document.getElementById('browse-btn').addEventListener('click', () => this.showDirBrowser());
+    document.getElementById('browse-btn').addEventListener('click', () => this.chooseDirectory());
+    document.getElementById('browse-local').addEventListener('click', () => {
+      this.picker?.abort();
+      this.showDirBrowser();
+    });
     document.getElementById('refresh-btn').addEventListener('click', () => { if (this.videoPath) this.loadVideos(this.videoPath); });
     document.getElementById('publish-btn').addEventListener('click', () => this.togglePublish());
 
@@ -59,17 +63,16 @@ class PopupController {
       document.getElementById('schedule-time-wrap').classList.toggle('hidden', !e.target.checked);
       this.updateScheduleHint();
     });
-    document.getElementById('auto-generate').addEventListener('change', (e) => {
-      document.getElementById('video-content-wrap').classList.toggle('hidden', !e.target.checked);
+    document.getElementById('custom-topics-enabled').addEventListener('change', (e) => {
+      document.getElementById('custom-topics-wrap').classList.toggle('hidden', !e.target.checked);
+      chrome.storage.local.set({ customTopicsEnabled: e.target.checked }).catch(console.error);
+    });
+    document.getElementById('custom-topics').addEventListener('input', (e) => {
+      chrome.storage.local.set({ customTopics: e.target.value }).catch(console.error);
     });
     document.getElementById('auto-retry').addEventListener('change', (e) => {
       document.getElementById('retry-options').classList.toggle('hidden', !e.target.checked);
     });
-    document.getElementById('auto-generate-row').addEventListener('click', () => {
-      document.getElementById('ai-config-wrap').classList.toggle('hidden');
-      document.getElementById('ai-arrow').classList.toggle('open');
-    });
-    document.getElementById('test-ai-btn').addEventListener('click', () => this.testAI());
     document.getElementById('server-port').addEventListener('change', () => { this.saveSettings(); this.checkServerStatus(); });
     const restoreBtn = document.getElementById('restore-btn');
     if (restoreBtn) restoreBtn.addEventListener('click', () => this.restoreLastQueue());
@@ -78,6 +81,7 @@ class PopupController {
 
     const pathInput = document.getElementById('video-path');
     pathInput.addEventListener('input', (e) => {
+      this.picker?.abort();
       this.videoPath = e.target.value;
       if (this.loadTimeout) clearTimeout(this.loadTimeout);
       this.loadTimeout = setTimeout(() => { if (e.target.value.trim()) this.loadVideos(e.target.value.trim()); }, 600);
@@ -106,16 +110,13 @@ class PopupController {
   async loadSettings() {
     try {
       const r = await chrome.storage.local.get([
-        'videoPath', 'aiProvider', 'aiKey', 'aiModel',
-        'autoGenerate', 'videoContent', 'scheduledPublish', 'scheduleTime',
+        'videoPath', 'customTopicsEnabled', 'customTopics', 'scheduledPublish', 'scheduleTime',
         'autoRetry', 'maxRetries', 'timeoutSeconds', 'serverPort'
       ]);
       if (r.videoPath) { document.getElementById('video-path').value = r.videoPath; this.videoPath = r.videoPath; this.loadVideos(r.videoPath); }
-      if (r.aiProvider) document.getElementById('ai-provider').value = r.aiProvider;
-      if (r.aiKey) document.getElementById('ai-key').value = r.aiKey;
-      if (r.aiModel) document.getElementById('ai-model').value = r.aiModel;
-      if (r.autoGenerate) { document.getElementById('auto-generate').checked = true; document.getElementById('video-content-wrap').classList.remove('hidden'); }
-      if (r.videoContent) document.getElementById('video-content').value = r.videoContent;
+      document.getElementById('custom-topics-enabled').checked = r.customTopicsEnabled === true;
+      document.getElementById('custom-topics-wrap').classList.toggle('hidden', r.customTopicsEnabled !== true);
+      if (typeof r.customTopics === 'string') document.getElementById('custom-topics').value = r.customTopics;
       if (r.scheduledPublish) { document.getElementById('scheduled-publish').checked = true; document.getElementById('schedule-time-wrap').classList.remove('hidden'); }
       if (r.scheduleTime) document.getElementById('schedule-time').value = r.scheduleTime;
       else this.setDefaultScheduleTime();
@@ -139,11 +140,6 @@ class PopupController {
     try {
       await chrome.storage.local.set({
         videoPath: this.videoPath,
-        aiProvider: document.getElementById('ai-provider').value,
-        aiKey: document.getElementById('ai-key').value,
-        aiModel: document.getElementById('ai-model').value,
-        autoGenerate: document.getElementById('auto-generate').checked,
-        videoContent: document.getElementById('video-content').value,
         scheduledPublish: document.getElementById('scheduled-publish').checked,
         scheduleTime: document.getElementById('schedule-time').value,
         autoRetry: document.getElementById('auto-retry').checked,
@@ -178,12 +174,14 @@ class PopupController {
     if (!path?.trim()) { this.updateStatus('请输入目录路径'); return; }
     path = path.trim();
     this.videoPath = path;
+    const request = this.videoRequest = Symbol();
     this.updateStatus('加载中...');
     try {
       const base = await this.serverBaseUrl();
       const r = await fetch(`${base}/api/videos?path=${encodeURIComponent(path)}`);
       if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || r.status); }
       const d = await r.json();
+      if (request !== this.videoRequest || this.videoPath !== path) return;
       if (d.videos?.length > 0) {
         const sorted = this.sortVideosByNumber(d.videos);
         this.videos = sorted;
@@ -196,6 +194,7 @@ class PopupController {
         this.clearList();
       }
     } catch (e) {
+      if (request !== this.videoRequest || this.videoPath !== path) return;
       this.updateStatus(e.message.includes('Failed') ? '服务未连接' : `错误: ${e.message}`);
       this.clearList();
     }
@@ -243,7 +242,7 @@ class PopupController {
       item.addEventListener('dragleave', () => item.classList.remove('drag-over'));
       item.addEventListener('drop', (e) => {
         e.stopPropagation();
-        if (item !== this.draggedItem) {
+        if (this.draggedItem && item !== this.draggedItem) {
           // #5: 重排 this.videos（而非仅 selectedVideos），保持 checkbox id 映射一致，
           // 否则后续 syncSelected 会把排序还原
           const vids = [...this.videos];
@@ -284,6 +283,7 @@ class PopupController {
         <span class="queue-name">${i+1}. ${this.escapeHtml(v.name)}</span>
         ${retries > 0 ? `<span class="queue-retry">重试${retries}次</span>` : ''}
         ${isSkipped ? '<span class="queue-status">已跳过</span>' : ''}
+        ${status === 'unpublished' ? '<span class="queue-status">未发布</span>' : ''}
         ${showConfirm ? `<span class="skip-inline">
           <button class="skip-yes" data-skip="${i}">跳过</button>
           <button class="skip-no" data-cancel="${i}">取消</button>
@@ -420,6 +420,7 @@ class PopupController {
   }
 
   handleProgressUpdate(msg) {
+    if (!this.isPublishing || this.stopping) return;
     const { step, detail, current, total, videoIndex, status, done,
             platformName, totalVideos, publishStartTime, retryCount, timeoutSeconds } = msg;
     if (videoIndex !== undefined && status) this.updateQueueStatus(videoIndex, status);
@@ -451,7 +452,7 @@ class PopupController {
     }
 
     if (done) {
-      setTimeout(() => {
+      this.finishTimer = setTimeout(() => {
         this.setPublishButtonState(false);
         this.hideProgress();
         this.hideAnimation();
@@ -465,14 +466,18 @@ class PopupController {
   // ========== 发布流程 ==========
 
   async startPublish() {
+    this.picker?.abort();
+    clearTimeout(this.finishTimer);
     if (!this.selectedPlatform) { this.updateStatus('请选择平台'); return; }
     if (!this.selectedVideos.length) { this.updateStatus('请选择视频'); return; }
 
-    const autoGen = document.getElementById('auto-generate').checked;
-    if (autoGen) {
-      if (!document.getElementById('ai-provider').value) { this.updateStatus('请选择 AI Provider'); return; }
-      if (!document.getElementById('ai-key').value.trim()) { this.updateStatus('请填写 API Key'); return; }
-      if (!document.getElementById('video-content').value.trim()) { this.updateStatus('请填写视频内容'); return; }
+    const customTopicsEnabled = document.getElementById('custom-topics-enabled').checked;
+    const topicsInput = document.getElementById('custom-topics');
+    const customTopics = customTopicsEnabled ? topicsInput.value : '';
+    if (customTopicsEnabled && !customTopics.trim()) {
+      this.updateStatus('请填写自定义话题或关闭开关');
+      topicsInput.focus();
+      return;
     }
 
     await this.saveSettings();
@@ -492,11 +497,7 @@ class PopupController {
     this.startPublishTimer(platformName, 0, this.selectedVideos.length, 0, this.timerTimeout);
 
     const settings = {
-      autoGenerate: autoGen,
-      aiProvider: document.getElementById('ai-provider').value,
-      aiKey: document.getElementById('ai-key').value.trim(),
-      aiModel: document.getElementById('ai-model').value.trim(),
-      videoContent: document.getElementById('video-content').value.trim(),
+      customTopicsEnabled, customTopics,
       scheduledPublish: document.getElementById('scheduled-publish').checked,
       scheduleTime: document.getElementById('schedule-time').value,
       autoRetry: document.getElementById('auto-retry').checked,
@@ -521,19 +522,47 @@ class PopupController {
   }
 
   async stopPublish() {
-    await chrome.runtime.sendMessage({ action: 'stopPublish' });
-    this.setPublishButtonState(false);
-    this.hideProgress();
+    const button = document.getElementById('publish-btn');
+    this.stopping = true;
+    clearTimeout(this.finishTimer);
     this.hideAnimation();
-    this.updateStatus('已停止');
-    this.skipConfirmIndex = -1;
-    this.renderQueue();
+    this.hideProgress();
+    button.disabled = true;
+    button.textContent = '停止中';
+    try {
+      const result = await chrome.runtime.sendMessage({ action: 'stopPublish' });
+      if (!result?.success) throw new Error();
+      this.setPublishButtonState(false);
+      this.hideProgress();
+      this.hideAnimation();
+      this.updateStatus('已停止');
+      this.skipConfirmIndex = -1;
+      // 下一次手动开始时，不再选中已成功和可能已提交的视频。
+      const exclude = new Set(result.completed);
+      if (result.submitted) exclude.add(result.unpublished);
+      this.videos.forEach((video, i) => {
+        const cb = document.getElementById(`v-${i}`);
+        if (cb && exclude.has(video.name)) cb.checked = false;
+      });
+      this.syncSelected();
+      this.videoStatuses = this.selectedVideos.map(v => v.name === result.unpublished ? 'unpublished' : 'pending');
+      this.videoRetries = [];
+      this.renderQueue();
+      await this.loadLastQueueRestore();
+    } catch (_) {
+      button.textContent = '停止';
+      this.updateStatus('未确认停止，请检查发布页面');
+    } finally {
+      this.stopping = false;
+      button.disabled = false;
+    }
   }
 
   async pollPublishState() {
     setInterval(async () => {
       try {
         const s = await chrome.runtime.sendMessage({ action: 'getPublishState' });
+        if (this.stopping) return;
         if (s?.isPublishing && !this.isPublishing) this.setPublishButtonState(true);
         else if (!s?.isPublishing && this.isPublishing) { this.setPublishButtonState(false); this.hideProgress(); this.hideAnimation(); }
       } catch (_) {}
@@ -542,27 +571,43 @@ class PopupController {
 
   updateStatus(t) { document.getElementById('status-text').textContent = t; }
 
-  // ========== AI 测试 ==========
-
-  async testAI() {
-    const provider = document.getElementById('ai-provider').value;
-    const apiKey = document.getElementById('ai-key').value.trim();
-    const model = document.getElementById('ai-model').value.trim();
-    const resultEl = document.getElementById('test-result');
-    const btn = document.getElementById('test-ai-btn');
-    if (!provider) { resultEl.className = 'test-result fail'; resultEl.textContent = '请先选择 Provider'; resultEl.classList.remove('hidden'); return; }
-    if (!apiKey) { resultEl.className = 'test-result fail'; resultEl.textContent = '请先填写 API Key'; resultEl.classList.remove('hidden'); return; }
-    btn.disabled = true; btn.textContent = '测试中...';
-    resultEl.className = 'test-result'; resultEl.textContent = ''; resultEl.classList.remove('hidden');
-    try {
-      const r = await chrome.runtime.sendMessage({ action: 'testAI', provider, apiKey, model });
-      if (r?.success) { resultEl.className = 'test-result ok'; resultEl.textContent = `连接成功! 回复: ${r.reply?.substring(0, 100) || '(空)'}`; }
-      else { resultEl.className = 'test-result fail'; resultEl.textContent = `失败: ${r?.error || '未知错误'}`; }
-    } catch (e) { resultEl.className = 'test-result fail'; resultEl.textContent = `错误: ${e.message}`; }
-    finally { btn.disabled = false; btn.textContent = '测试连接'; }
-  }
-
   // ========== 目录浏览器 ==========
+
+  async chooseDirectory() {
+    if (this.picker) return;
+    const picker = this.picker = new AbortController();
+    const button = document.getElementById('browse-btn');
+    button.disabled = true;
+    this.updateStatus('未弹出窗口可点「内置浏览」');
+    const timeout = setTimeout(() => {
+      picker.abort();
+      this.showDirBrowser();
+    }, 120000);
+    try {
+      const base = await this.serverBaseUrl();
+      const response = await fetch(base + '/api/choose-directory', {
+        method: 'POST', signal: picker.signal,
+        headers: { 'Content-Type': 'application/json' }, body: '{}'
+      });
+      if (!response.ok) throw new Error();
+      const { path } = await response.json();
+      if (picker.signal.aborted) return;
+      if (path === null) { this.updateStatus('已取消选择'); return; }
+      if (typeof path !== 'string' || !path) throw new Error();
+      clearTimeout(this.loadTimeout);
+      document.getElementById('video-path').value = path;
+      this.loadVideos(path);
+    } catch (_) {
+      if (!picker.signal.aborted) {
+        this.updateStatus('已切换到内置浏览');
+        this.showDirBrowser();
+      }
+    } finally {
+      clearTimeout(timeout);
+      this.picker = null;
+      button.disabled = false;
+    }
+  }
 
   showDirBrowser() {
     if (document.getElementById('dir-mask')) return;
@@ -597,8 +642,8 @@ class PopupController {
       const d = await r.json();
       const dirs = d.directories || [];
       let html = '';
-      if (dir !== '/') {
-        const parent = dir.split('/').slice(0, -1).join('/') || '/';
+      if (dir !== '/' && dir !== d.parentPath) {
+        const parent = d.parentPath || dir.split('/').slice(0, -1).join('/') || '/';
         html += `<div class="dir-item up" data-path="${this.escapeHtml(parent)}"><span class="arrow">▴</span>返回上级</div>`;
       }
       // 目录名/路径为用户可控文本（本地目录名可含 HTML 特殊字符），必须转义
@@ -618,15 +663,16 @@ class PopupController {
     } catch (_) {}
   }
 
-  pendingCount() {
-    if (!this.lastQueue || !Array.isArray(this.lastQueue.videos) || !this.lastQueue.videos.length) return 0;
-    return this.lastQueue.videos.filter(v => (this.lastQueue.statuses[v.name] || 'pending') !== 'success').length;
+  pendingVideos() {
+    const q = this.lastQueue;
+    if (!Array.isArray(q?.videos)) return [];
+    return q.videos.filter(v => v.name !== q.needsReview && !['success', 'unknown'].includes(q.statuses[v.name]));
   }
 
   renderRestoreButton() {
     const wrap = document.getElementById('restore-wrap');
     if (!wrap) return;
-    const n = this.pendingCount();
+    const n = this.pendingVideos().length;
     if (n > 0) {
       wrap.classList.remove('hidden');
       document.getElementById('restore-btn').textContent = `恢复上次队列（${n} 个未完成）`;
@@ -638,9 +684,7 @@ class PopupController {
   async restoreLastQueue() {
     if (!this.lastQueue) return;
     const q = this.lastQueue;
-    const pendingNames = new Set(
-      q.videos.filter(v => (q.statuses[v.name] || 'pending') !== 'success').map(v => v.name)
-    );
+    const pendingNames = new Set(this.pendingVideos().map(v => v.name));
     if (!pendingNames.size) return;
     if (q.videoPath) {
       document.getElementById('video-path').value = q.videoPath;

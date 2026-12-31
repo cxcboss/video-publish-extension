@@ -1,12 +1,12 @@
 # 视频发布助手
 
-AI 驱动的浏览器扩展 + 桌面管理工具，支持自动发布视频到抖音和视频号平台。
+浏览器扩展 + 桌面管理工具，支持自动发布视频到抖音和视频号平台。
 
 ## 功能特性
 
 - **双平台发布** — 抖音、视频号一键发布
-- **AI 智能生成** — 根据视频内容自动生成话题标签和描述文案
-- **多 AI Provider** — 小米 MiMo、OpenAI、Gemini、豆包、DeepSeek
+- **自定义话题标签** — 默认关闭，开启后整批视频使用自己填写的文字
+- **系统选择文件夹** — Windows 和 Mac 的桌面助手提供系统目录选择器，保留插件内置浏览和手动输入
 - **定时发布** — 抖音原生定时发布，视频号自动延时
 - **批量发布** — 目录自动加载，拖拽排序，队列发布
 - **星图任务** — 抖音小游戏自动关联星图任务
@@ -29,7 +29,7 @@ video-publish-extension/
 ├── chrome-extension/          # Chrome 浏览器扩展
 │   ├── manifest.json
 │   ├── popup/                 # 弹窗 UI（发布控制面板）
-│   ├── background/            # 后台服务（AI 调用、发布流程、超时重试、状态持久化）
+│   ├── background/            # 后台服务（发布流程、超时重试、状态持久化）
 │   ├── content/               # 页面自动化脚本
 │   │   ├── douyin.js          # 抖音创作者平台
 │   │   └── weixin.js          # 视频号发布平台
@@ -41,6 +41,7 @@ video-publish-extension/
 ├── tests/                     # node:test 测试（纯函数 + 服务 API/安全）
 ├── mac-app/                   # Mac 原生桌面工具（Swift/SwiftUI）
 │   ├── Package.swift
+│   ├── FolderPicker.swift       # 系统目录选择器
 │   └── Sources/
 ├── win_app/                   # Windows 桌面工具（Flutter）
 │   ├── lib/main.dart
@@ -55,14 +56,14 @@ video-publish-extension/
 
 1. 从 [GitHub Releases](https://github.com/cxcboss/video-publish-extension/releases/latest) 下载对应平台的安装包。
    - Windows x64 运行 `video-publisher-vX.Y.Z-windows-x64-setup.exe`，按向导安装。
-   - macOS 13 及以上打开 `video-publisher-vX.Y.Z-mac-universal.dmg`，把 App 拖到「应用程序」。Intel 和 Apple 芯片使用同一个文件。
+   - 配备 Apple 芯片的 Mac（macOS 13 及以上）打开 `video-publisher-vX.Y.Z-mac-arm64.dmg`，把 App 拖到「应用程序」。
 2. 打开「AI视频发布助手」，点击「启动服务」。安装包已内置 Node.js 和服务依赖。
 3. 点击「打开目录」，在 Chrome 的 `chrome://extensions/` 中开启开发者模式，点「加载已解压的扩展程序」，选择刚才打开的 `chrome-extension` 目录。
 4. 以后可在 App 中检查更新。更新插件后，到 Chrome 的扩展管理页点「重新加载」。
 
 安装包尚未使用开发者证书签名，macOS 版未公证，首次打开时系统可能显示提示。请只从本项目 Release 获取安装包。
 
-**已使用 v2.10.0 的用户**　补发的桌面安装包内置了修订后的插件，保留了原始 Release 的标签和 ZIP。App 不会自动覆盖已有插件。如果希望应用同版本修复，请在没有发布任务时点击「重新安装插件」（Mac 为「重新安装」），再到 Chrome 重新加载。手动加载过其他目录的用户请确认 Chrome 使用的是 App 打开的目录。
+**升级已有安装**　请等当前发布任务结束，停止服务并退出旧 App，再安装新版本。App 会保留已有插件。点击「检测更新」→「更新插件」，然后在 Chrome 扩展管理页重新加载。手动加载过其他目录的用户请确认 Chrome 使用的是 App 打开的目录。
 
 ### 方式二：手动安装
 
@@ -74,24 +75,18 @@ cd local-server && npm install && node server.js
 #    chrome://extensions → 开发者模式 → 加载已解压的扩展程序 → 选择 chrome-extension/
 ```
 
-## AI 配置
+## 发布设置
 
-扩展内点击「AI 配置」展开设置：
-
-| Provider | 端点 | 默认模型 |
-|----------|------|----------|
-| 小米 MiMo | `api.xiaomimimo.com` | mimo-v2.5 |
-| OpenAI | `api.openai.com` | gpt-4o-mini |
-| Gemini | `generativelanguage.googleapis.com` | gemini-2.0-flash |
-| 豆包 | `ark.cn-beijing.volces.com` | doubao-seed-2-0-mini-260215 |
-| DeepSeek | `api.deepseek.com` | deepseek-chat |
+- 点击「选择文件夹」打开系统窗口。未装新版助手时自动使用内置浏览。系统窗口未显示时，也可直接点「内置浏览」或粘贴文件夹路径。点击取消会保留原目录。
+- 「自定义话题标签」默认关闭。普通视频沿用 `#动画 #奇葩游戏 #游戏视频 #小游戏 #休闲游戏`，抖音星图任务使用 `#抖音小游戏`。开启后用输入的整段文字替换默认内容，支持空格、换行和多个 `#话题`。留空时无法开始发布。
+- 点击「停止」会关闭本次发布页，取消重试和下一条任务，保留已完成记录。正在处理且未确认成功的条目标为「未发布」。停止不能撤回已经发给平台的请求。再次点击「发布」才会启动新任务。
+- 可以切换到其他应用。请保持 Chrome、发布页和本地服务运行。电脑休眠、浏览器冻结页面或平台要求验证码时，发布可能暂停。
 
 ## 文件命名规则
 
 | 格式 | 行为 |
 |------|------|
-| `游戏名-视频描述.mp4` | AI 生成文案 |
-| `123-xxx.mp4` | 跳过 AI，使用默认话题 |
+| `游戏名-视频描述.mp4`、`123-xxx.mp4` | 使用默认或自定义话题 |
 | `小游戏-任务名.mp4` | 抖音自动关联星图任务 |
 | `原创-xxx.mp4` | 跳过活动选择 |
 
@@ -127,6 +122,7 @@ cd local-server && npm install && node server.js
 | GET | `/api/videos?path=` | 视频列表 |
 | GET | `/api/video/file?path=` | 视频文件（Range） |
 | GET | `/api/directories?path=` | 子目录列表 |
+| POST | `/api/choose-directory` | 扩展请求桌面助手打开系统文件夹选择器 |
 | GET | `/api/publish-history?limit=&offset=` | 发布历史（分页） |
 | POST | `/api/publish-record` | 新增记录 |
 | DELETE | `/api/publish-record/:id` | 删除记录 |

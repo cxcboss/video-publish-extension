@@ -12,12 +12,13 @@ permissions:
 
 jobs:
   build-mac:
-    runs-on: macos-26
+    # 构建机交叉编译，安装包中的应用与 Node.js 均只包含 arm64。
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: '22.24.0'
       - name: Test updater
         run: swift test --package-path mac-app
       - name: Build and verify Apple Silicon DMG

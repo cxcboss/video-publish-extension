@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AI 视频发布助手</title>
+  <title>视频发布助手</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -98,48 +98,31 @@
       </div>
     </div>
 
-    <!-- AI 生成 -->
+    <!-- 自定义话题 -->
     <div class="section compact section-controls">
-      <div class="row-between clickable" id="auto-generate-row">
-        <label class="toggle-label" onclick="event.stopPropagation()">
-          <input type="checkbox" id="auto-generate">
-          <span class="toggle-switch"></span>
-          <span>AI 生成文案和标签</span>
-        </label>
-        <span class="arrow" id="ai-arrow" title="AI 配置">▸</span>
-      </div>
-      <div id="ai-config-wrap" class="hidden">
-        <div class="form-row" style="margin-top:8px">
-          <label>Provider</label>
-          <select id="ai-provider">
-            <option value="">-- 选择 --</option>
-            <option value="mimo">小米 MiMo (mimo-v2.5)</option>
-            <option value="openai">OpenAI GPT</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="doubao">豆包 (字节)</option>
-            <option value="deepseek">DeepSeek</option>
-          </select>
-        </div>
-        <div class="form-row"><label>API Key</label><input type="password" id="ai-key" placeholder="sk-..."></div>
-        <div class="form-row"><label>Model</label><input type="text" id="ai-model" placeholder="可选，留空用默认"></div>
-        <button id="test-ai-btn" class="test-btn">测试连接</button>
-        <div id="test-result" class="test-result hidden"></div>
-      </div>
-      <div id="video-content-wrap" class="hidden">
-        <textarea id="video-content" placeholder="描述视频内容，AI 根据此内容生成话题标签（最多5个）和描述文案"></textarea>
+      <label class="toggle-label">
+        <input type="checkbox" id="custom-topics-enabled" aria-controls="custom-topics-wrap">
+        <span class="toggle-switch"></span>
+        <span>自定义话题标签</span>
+      </label>
+      <div id="custom-topics-wrap" class="hidden">
+        <textarea id="custom-topics" aria-label="自定义话题内容" aria-describedby="topics-hint"
+          placeholder="例如：今天玩什么？ #小游戏 #休闲游戏"></textarea>
+        <div class="hint" id="topics-hint">整批视频使用这段文字，替换默认话题。需要话题时请加 #。</div>
       </div>
     </div>
 
     <!-- 视频目录 -->
     <div class="section compact section-controls">
       <div class="path-row">
-        <input type="text" id="video-path" placeholder="视频目录路径 /Users/xxx/Videos">
+        <input type="text" id="video-path" aria-label="视频文件夹" placeholder="输入或粘贴视频文件夹路径">
         <button id="refresh-btn" class="path-btn refresh" title="刷新列表">↻</button>
-        <button id="browse-btn" class="path-btn">浏览</button>
+        <button id="browse-btn" class="path-btn" title="用系统窗口选择视频文件夹">选择文件夹</button>
       </div>
       <div class="row-between" style="margin-top:6px">
-        <span class="hint">本地服务端口（默认 3000）</span>
+        <button id="browse-local" class="browse-local" title="使用插件原有的目录浏览窗口">内置浏览</button>
         <div class="inline-input">
+          <label class="small-label" for="server-port" title="默认 3000">本地服务端口</label>
           <input type="number" id="server-port" min="1" max="65535" value="3000" class="small-input" style="width:70px">
         </div>
       </div>
