@@ -217,6 +217,19 @@ function addRecord(record) {
   count.textContent = list.childElementCount + ' 条';
 }
 
+// 倒计时期间的预览和确认框留在下半屏，不能让模态层挡住取消按钮。
+function openDialog(dialog) {
+  if (byId('power-panel').hidden) return dialog.showModal();
+  document.querySelector('nav').inert = document.querySelector('main').inert = true;
+  dialog.addEventListener('close', () => {
+    document.querySelector('nav').inert = document.querySelector('main').inert = false;
+  }, { once: true });
+  dialog.show();
+}
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') document.querySelector('dialog[open]:not(:modal)')?.close();
+});
+
 function confirmAction(title, info, file, action) {
   const modal = byId('confirm');
   byId('confirm-title').textContent = title;
@@ -226,7 +239,7 @@ function confirmAction(title, info, file, action) {
   modal.returnValue = 'cancel';
   return new Promise(resolve => {
     modal.addEventListener('close', () => resolve(modal.returnValue === 'ok'), { once: true });
-    modal.showModal();
+    openDialog(modal);
   });
 }
 
@@ -238,7 +251,7 @@ async function act(record, action) {
     byId('video-title').textContent = videoName;
     byId('video-error').hidden = true;
     video.src = '/api/video/file?path=' + encodeURIComponent(videoPath.replace(/[\\/]+$/, '') + '/' + videoName);
-    byId('preview').showModal();
+    openDialog(byId('preview'));
     await video.play().catch(() => {});
   } else if (action === 'retry') {
     await post('/api/retry-queue', { videoName, videoPath, platform });
@@ -302,16 +315,28 @@ async function load(append = false) {
 // 只允许本次完工页启动倒计时。刷新或从另一窗口查看时只能读取状态和取消。
 let powerChecked = false;
 let powerPoll, powerTick;
+function sizePowerPanel() {
+  const height = byId('power-panel').offsetHeight;
+  document.documentElement.style.scrollPaddingTop = height + 'px';
+  document.body.style.setProperty('--dialog-height', (innerHeight - height - 16) + 'px');
+}
+
 function stopPowerUI() {
   clearInterval(powerTick);
   clearTimeout(powerPoll);
   byId('power-panel').hidden = true;
+  document.title = '发布历史记录 · 视频发布助手';
+  window.removeEventListener('resize', sizePowerPanel);
+  sizePowerPanel();
 }
 
 async function initPower() {
   powerChecked = true;
   const panel = byId('power-panel');
-  const label = byId('countdown');
+  const label = byId('seconds');
+  const message = byId('power-message');
+  const reminder = message.textContent;
+  window.addEventListener('resize', sizePowerPanel);
   const cancel = byId('cancel-power');
   const sync = async (initial = false) => {
     try {
@@ -319,24 +344,35 @@ async function initPower() {
       if (cancel.disabled) return;
       if (current.state === 'idle') return stopPowerUI();
       panel.hidden = false;
+      sizePowerPanel();
       clearInterval(powerTick);
       if (current.state !== 'countdown') {
-        label.textContent = current.state === 'failed' ? '关机请求失败' : '已向 Windows 发送关机请求';
+        label.textContent = '0';
+        byId('time-left').setAttribute('stroke-dashoffset', '60');
+        message.textContent = current.state === 'failed' ? '关机请求失败' : '已向 Windows 发送关机请求';
+        document.title = message.textContent;
+        byId('power-hint').hidden = true;
         cancel.hidden = true;
         if (current.state === 'requested') powerPoll = setTimeout(sync, 2000);
         return;
       }
+      message.textContent = reminder;
       const deadline = performance.now() + current.remaining;
       const show = () => {
         const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-        label.textContent = seconds + ' 秒后自动关机，请保存工作';
+        if (label.textContent === String(seconds) && !initial) return;
+        label.textContent = seconds;
+        byId('time-left').setAttribute('stroke-dashoffset', String(60 - seconds));
+        panel.classList.toggle('urgent', seconds <= 10);
+        document.title = seconds + ' 秒后自动关机 · 视频发布助手';
       };
       show();
       powerTick = setInterval(show, 250);
       powerPoll = setTimeout(sync, Math.min(3000, current.remaining + 100));
     } catch (_) {
       clearInterval(powerTick);
-      label.textContent = '无法读取关机状态，请检查应用';
+      label.textContent = '–';
+      message.textContent = '无法读取关机状态，请检查应用';
       if (initial && powerTicket) toast('未能确认关机倒计时');
       if (!panel.hidden && !cancel.disabled) powerPoll = setTimeout(sync, 2000);
     }
@@ -355,7 +391,7 @@ async function initPower() {
   };
   if (powerTicket) {
     panel.hidden = false;
-    label.textContent = '60 秒后自动关机，请保存工作';
+    sizePowerPanel();
   }
   await sync(true);
 }

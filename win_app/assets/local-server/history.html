@@ -32,6 +32,24 @@
       <symbol id="power" viewBox="0 0 24 24"><path d="M12 2v9M7 5a9 9 0 1 0 10 0"/></symbol>
     </defs>
   </svg>
+  <aside id="power-panel" hidden aria-labelledby="power-title">
+    <div class="power-ring">
+      <svg class="clock-face" aria-hidden="true" viewBox="0 0 200 200">
+        <defs><linearGradient id="flame" x1=".3" y1="0" x2=".7" y2="1">
+          <stop stop-color="#ff9943"/><stop offset="1" stop-color="#fa3a2f"/>
+        </linearGradient></defs>
+        <circle class="track" cx="100" cy="100" r="92"/>
+        <circle id="time-left" cx="100" cy="100" r="92" pathLength="60" stroke="url(#flame)" stroke-dasharray="60" transform="rotate(-90 100 100)"/>
+      </svg>
+      <div id="countdown" role="timer"><strong id="seconds">60</strong><span>秒</span></div>
+    </div>
+    <div class="power-copy">
+      <h2 id="power-title"><svg><use href="#power"/></svg>自动关机倒计时</h2>
+      <p id="power-message" role="status">电脑即将关机，请及时保存工作。</p>
+      <p id="power-hint">关闭此网页不会取消关机。</p>
+      <button id="cancel-power"><svg><use href="#close"/></svg>取消关机</button>
+    </div>
+  </aside>
   <nav><div class="wrap nav-inner">
     <svg class="logo" aria-hidden="true"><use href="#brand"/></svg>
     <strong>视频发布助手</strong>
@@ -39,10 +57,6 @@
     <button id="refresh-btn" class="round" title="刷新记录" aria-label="刷新记录"><svg><use href="#refresh"/></svg></button>
   </div></nav>
   <main class="wrap">
-    <aside id="power-panel" hidden>
-      <svg><use href="#power"/></svg><strong id="countdown" role="timer"></strong>
-      <button id="cancel-power">取消关机</button>
-    </aside>
     <div class="heading">
       <h1>发布历史记录</h1>
       <div id="scopes" class="segments" role="group" aria-label="统计范围">

@@ -36,7 +36,22 @@ module.exports = async function testHistory(context, base, videoPath) {
   await page.goto(base + '/?batch=' + batchId + '#shutdown=mock');
   await page.waitForSelector('#cancel-power');
   await page.waitForFunction(() => location.hash === '' && document.querySelector('#countdown').textContent.includes('秒'));
+  for (const [width, height] of [[1440, 900], [1024, 660], [390, 844], [320, 568], [820, 390]]) {
+    await page.setViewportSize({ width, height });
+    const fits = await page.evaluate(() => {
+      const panel = document.querySelector('#power-panel').getBoundingClientRect();
+      const cancel = document.querySelector('#cancel-power').getBoundingClientRect();
+      return panel.top === 0 && panel.height >= innerHeight / 2 && panel.width === innerWidth &&
+        cancel.width >= 150 && cancel.height >= 40 && cancel.bottom <= innerHeight && document.body.scrollWidth <= innerWidth;
+    });
+    assert.ok(fits, '上半屏倒计时或按钮布局异常 ' + width + 'x' + height);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.locator('.preview-icon').last().click();
+  await page.waitForSelector('#preview[open]');
   await page.click('#cancel-power');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#preview', { state: 'hidden' });
   await page.waitForSelector('#power-panel', { state: 'hidden' });
   assert.equal(power[0], 'activate');
   assert.ok(power.includes('cancel'));

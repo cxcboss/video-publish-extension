@@ -19,7 +19,7 @@ button:disabled { opacity: .55; cursor: default }
 :focus-visible { outline: 3px solid #489aff88; outline-offset: 2px }
 [hidden] { display: none !important }
 .symbols { width: 0; height: 0; position: absolute }
-svg:not(#mascot, .symbols, .logo) { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+svg:not(#mascot, .symbols, .logo, .clock-face) { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 .wrap { width: min(1010px, 92%); margin: 0 auto }
 nav { background: var(--edge); border-bottom: 1px solid var(--line) }
 .nav-inner, .heading, .toolbar, .tagline, .eyebrow, .search, .metric > div, summary, .history-item, .actions, .meta, .status, header, aside { display: flex; align-items: center }
@@ -116,9 +116,42 @@ details:not([open]) summary svg:last-child { transform: rotate(-90deg) }
 .empty { padding: 46px 16px }
 .foot { font-size: 12px; margin-top: 20px }
 #more-btn { margin: 15px auto; display: flex; padding: 8px 20px; font-size: 14px; color: var(--blue); border-radius: 15px }
-aside { position: sticky; top: 10px; z-index: 5; margin: 16px 0; background: var(--sand); color: var(--warm); border: 1px solid #f9ad4980; border-radius: 15px; padding: 13px 20px; gap: 12px; box-shadow: var(--shadow) }
-aside strong { font-size: 15px; font-variant-numeric: tabular-nums }
-aside button { margin-left: auto; background: var(--paper); color: var(--ink); border-radius: 18px; padding: 6px 14px; white-space: nowrap; font-size: 14px; font-weight: 600 }
+/* 仅关机倒计时占据上半屏，滚动列表和打开预览时仍能直接取消。 */
+#power-panel {
+  position: sticky; top: 0; z-index: 9; width: 100%; min-height: 52vh; min-height: 52dvh;
+  padding: 3vh 5vw; justify-content: center; gap: clamp(32px, 7vw, 116px);
+  background: radial-gradient(ellipse 43% 125% at 29% 47%, #fffdf4, transparent),
+    linear-gradient(120deg, #ffedcb, #fff2e6 48%, #ffd8ca);
+  color: #32190f; box-shadow: 0 1px 0 #a44d221c, 0 8px 30px #b44f1710;
+}
+.power-ring {
+  --dial: min(39vh, 32vw, 448px);
+  position: relative; flex: none; width: var(--dial); height: var(--dial); border-radius: 50%;
+  display: grid; place-items: center; background: #ffffff9e; box-shadow: 0 12px 36px #b7521918;
+}
+.clock-face { width: 100%; height: 100%; position: absolute; inset: 0; fill: none; stroke-width: 10; stroke-linecap: round }
+.clock-face .track { stroke: #ed89502b }
+#time-left { transition: stroke-dashoffset .35s ease-out }
+#countdown { display: grid; justify-items: center; gap: calc(var(--dial) * .018); line-height: 1 }
+#seconds {
+  font-size: calc(var(--dial) * .41); font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.055em;
+  padding-right: .055em; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+#countdown span { font-size: calc(var(--dial) * .085); font-weight: 600; color: #a84017 }
+#power-title { font-size: clamp(32px, min(4.3vw, 6.4vh), 72px); display: flex; gap: .28em; align-items: center }
+#power-title svg { width: 1em; height: 1em; stroke-width: 2.3; color: #db351a }
+#power-message { font-size: clamp(18px, min(2.15vw, 3.2vh), 38px); font-weight: 600; margin-top: 1.2vh }
+#power-hint { font-size: clamp(15px, min(1.55vw, 2.35vh), 28px); margin-top: 4px; color: #805339 }
+#cancel-power {
+  border-radius: 999px; margin-top: 3vh; padding: .6em 1.7em; min-height: 60px;
+  width: min(100%, 13em); font-size: clamp(22px, min(2.45vw, 3.6vh), 38px); font-weight: 650;
+  background: #d5351b; color: white; box-shadow: 0 7px 18px #cd341929; gap: .4em;
+}
+#cancel-power svg { width: 1.1em; height: 1.1em; stroke-width: 2.4 }
+#cancel-power:hover { background: #be2810 }
+#cancel-power:focus-visible { outline: 4px solid #9b281e; outline-offset: 6px }
+#power-panel.urgent { background: linear-gradient(115deg, #ffe5d8, #ffc6b4) }
+.urgent #seconds { color: #d5351b }
 dialog { border: none; color: var(--ink); border-radius: 22px; padding: 24px; background: var(--paper); max-width: 93vw; max-height: 93vh; box-shadow: 0 22px 80px #0002 }
 dialog::backdrop { background: #0b122865; backdrop-filter: blur(8px) }
 #preview { width: min(860px, 93vw); padding: 0; overflow: auto }
@@ -184,8 +217,7 @@ form .danger:hover { background: #bd272b }
   .actions { gap: 8px }
   summary { padding: 14px 12px }
   .meta { font-size: 11px; gap: 4px }
-  aside { padding: 11px 12px; gap: 7px }
-  aside strong, aside button { font-size: 13px }
+  .tagline { text-wrap: pretty }
   .foot { font-size: 11px }
 }
 @media (max-width: 400px) {
@@ -197,6 +229,33 @@ form .danger:hover { background: #bd272b }
   #headline { max-width: 78%; font-size: 18px }
   #finish { font-size: 11px }
 }
+@media (max-width: 700px) and (min-height: 520px) {
+  #power-panel { flex-direction: column; gap: 1.5vh; padding: 2vh 12px; text-align: center }
+  .power-ring { --dial: min(22vh, 52vw) }
+  #power-title { justify-content: center; font-size: clamp(23px, 3.5vh, 34px) }
+  #power-message { margin-top: 4px; font-size: clamp(16px, 2.4vh, 22px) }
+  #power-hint { margin-top: 1px; font-size: 14px }
+  #cancel-power { margin-top: 1.6vh; font-size: 21px; min-height: 54px; padding: 9px 30px }
+}
+@media (max-height: 519px) {
+  #power-panel { gap: 4vw; padding: 10px 3vw }
+  .power-ring { --dial: min(42vh, 32vw) }
+  #power-title { font-size: clamp(16px, 5vh, 26px) }
+  #power-message { font-size: clamp(13px, 3.5vh, 18px); margin-top: 0 }
+  #power-hint { font-size: 12px; margin: 0 }
+  #cancel-power { min-height: 40px; font-size: 17px; padding: 6px 12px; margin-top: 8px }
+}
+@media (prefers-color-scheme: dark) {
+  #power-panel { background: radial-gradient(ellipse at 29% 50%, #532b1e, #2d1b16 85%); color: #fff5eb }
+  #power-panel.urgent { background: #4e1d13 }
+  #power-title svg, .urgent #seconds { color: #ff825e }
+  .power-ring { background: #ffffff09 }
+  #power-hint, #countdown span { color: #ffc3a5 }
+}
+body:has(#power-panel:not([hidden])) dialog[open] {
+  position: fixed; inset: auto 0 1vh; max-height: var(--dialog-height, 45vh); margin: auto; box-shadow: 0 0 0 150vmax #080b122e, 0 12px 48px #0003;
+}
+body:has(#power-panel:not([hidden])) video { max-height: calc(var(--dialog-height, 45vh) - 62px) }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important }
 }
