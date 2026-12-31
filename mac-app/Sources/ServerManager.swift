@@ -16,26 +16,28 @@ class ServerManager: ObservableObject {
             .path
     }
 
-    var serverDir: String { (projectRoot as NSString).appendingPathComponent("local-server") }
-    var extSource: String { (projectRoot as NSString).appendingPathComponent("chrome-extension") }
-    var extensionDest: String {
-        let paths = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-        return paths[0].appendingPathComponent("AI视频发布助手/chrome-extension").path
+    private let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("AI视频发布助手")
+    private var bundledNode: URL? {
+        guard let url = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("node"),
+              FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        return url
     }
+    var hasBundledRuntime: Bool { bundledNode != nil }
+    private var sourceRoot: String {
+        if hasBundledRuntime, let resources = Bundle.main.resourcePath { return resources }
+        return projectRoot
+    }
+    var serverDir: String { (sourceRoot as NSString).appendingPathComponent("local-server") }
+    var extSource: String { (sourceRoot as NSString).appendingPathComponent("chrome-extension") }
+    var extensionDest: String { support.appendingPathComponent("chrome-extension").path }
 
     // MARK: - 自动释放插件
 
     func autoExtractExtension() {
-        let dest = URL(fileURLWithPath: extensionDest)
-        if FileManager.default.fileExists(atPath: dest.path) { return }
-        let src = URL(fileURLWithPath: extSource)
-        guard FileManager.default.fileExists(atPath: src.path) else { return }
+        if getInstalledVersion() != nil { return }
         do {
-            let parent = dest.deletingLastPathComponent()
-            if !FileManager.default.fileExists(atPath: parent.path) {
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            }
-            try FileManager.default.copyItem(at: src, to: dest)
+            try installExtension()
         } catch {
             serverError = "自动释放插件失败: \(error.localizedDescription)"
         }
@@ -71,7 +73,7 @@ class ServerManager: ObservableObject {
     // MARK: - 启动服务
 
     func startServer() {
-        if isRunning { return }
+        if isRunning || process?.isRunning == true { return }
 
         let nodePaths = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
         var nodeURL: URL?
@@ -80,7 +82,7 @@ class ServerManager: ObservableObject {
                 nodeURL = URL(fileURLWithPath: p); break
             }
         }
-        guard let nodeBin = nodeURL else {
+        guard let nodeBin = bundledNode ?? nodeURL else {
             serverError = "未找到 Node.js，请先安装"; return
         }
         let serverJS = (serverDir as NSString).appendingPathComponent("server.js")
@@ -92,6 +94,17 @@ class ServerManager: ObservableObject {
         task.executableURL = nodeBin
         task.arguments = ["server.js"]
         task.currentDirectoryURL = URL(fileURLWithPath: serverDir)
+        if hasBundledRuntime {
+            // App 可从只读磁盘映像运行。历史和队列始终留在可写的用户目录。
+            let dataDir = support.appendingPathComponent("local-server")
+            do { try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true) }
+            catch { serverError = error.localizedDescription; return }
+            var env = ProcessInfo.processInfo.environment
+            env["PORT"] = "3000"
+            env["VPE_HISTORY_FILE"] = dataDir.appendingPathComponent("publish_history.json").path
+            env["VPE_RETRY_FILE"] = dataDir.appendingPathComponent("retry_queue.json").path
+            task.environment = env
+        }
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
         do { try task.run(); process = task; serverError = "" }
@@ -103,8 +116,12 @@ class ServerManager: ObservableObject {
     }
 
     func stopServer() {
-        process?.terminate()
-        process = nil
+        guard let process = process, process.isRunning else {
+            serverError = "该服务由其他进程启动，请在原处停止"
+            return
+        }
+        process.terminate()
+        self.process = nil
         isRunning = false
         statusText = "服务未运行"
     }
@@ -134,18 +151,7 @@ class ServerManager: ObservableObject {
     // MARK: - 安装插件
 
     func installExtension() throws {
-        guard FileManager.default.fileExists(atPath: extSource) else {
-            throw NSError(domain: "install", code: -1, userInfo: [NSLocalizedDescriptionKey: "源插件目录不存在"])
-        }
-        let dst = URL(fileURLWithPath: extensionDest)
-        let parent = dst.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: parent.path) {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        }
-        if FileManager.default.fileExists(atPath: dst.path) {
-            try FileManager.default.removeItem(at: dst)
-        }
-        try FileManager.default.copyItem(atPath: extSource, toPath: extensionDest)
+        try UpdateService.install(from: URL(fileURLWithPath: extSource), destDir: extensionDest)
     }
 
     // MARK: - 打开目录

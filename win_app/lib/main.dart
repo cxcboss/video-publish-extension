@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'extension_install.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
@@ -13,22 +13,6 @@ void main() async {
   await windowManager.ensureInitialized();
   runApp(const VideoPublisherApp());
 }
-
-const _bundledFiles = <String>[
-  'assets/chrome-extension/manifest.json',
-  'assets/chrome-extension/background/background.js',
-  'assets/chrome-extension/content/douyin.js',
-  'assets/chrome-extension/content/weixin.js',
-  'assets/chrome-extension/shared/pure.js',
-  'assets/chrome-extension/popup/popup.html',
-  'assets/chrome-extension/popup/popup.js',
-  'assets/chrome-extension/popup/popup.css',
-  'assets/chrome-extension/icons/icon16.png',
-  'assets/chrome-extension/icons/icon48.png',
-  'assets/chrome-extension/icons/icon128.png',
-  'assets/local-server/server.js',
-  'assets/local-server/package.json',
-];
 
 class VideoPublisherApp extends StatelessWidget {
   const VideoPublisherApp({super.key});
@@ -67,7 +51,14 @@ class _HomePageState extends State<HomePage> with WindowListener {
 
   String _appDir = '';
   String get extDest => p.join(_appDir, 'chrome-extension');
-  String get serverDir => p.join(_appDir, 'local-server');
+  final _exeDir = p.dirname(Platform.resolvedExecutable);
+  String get _assets => p.join(_exeDir, 'data', 'flutter_assets', 'assets');
+  String get _bundledNode => p.join(_exeDir, 'node.exe');
+  bool get _hasRuntime => File(_bundledNode).existsSync();
+  String get _dataDir => p.join(_appDir, 'local-server');
+  String get serverDir => _hasRuntime ? p.join(_assets, 'local-server') : _dataDir;
+  Process? _server;
+  bool _installing = false;
 
   SystemTray? _tray;
   bool _minimizedToTray = false;
@@ -99,7 +90,11 @@ class _HomePageState extends State<HomePage> with WindowListener {
     await windowManager.setTitle('视频发布助手');
     final appSupport = await getApplicationSupportDirectory();
     _appDir = p.join(appSupport.path, 'AI视频发布助手');
-    await _ensureBundled();
+    try {
+      await _ensureBundled();
+    } catch (e) {
+      _showToast('初始化失败: $e');
+    }
     await _initTray();
     _refreshEnv();
     _checkStatus();
@@ -109,18 +104,24 @@ class _HomePageState extends State<HomePage> with WindowListener {
     final silentFile = File(p.join(_appDir, '_silent_start'));
     if (await silentFile.exists()) {
       await silentFile.delete();
-      await windowManager.hide();
-      _minimizedToTray = true;
+      if (_tray != null) {
+        await windowManager.hide();
+        _minimizedToTray = true;
+      }
       if (!serverRunning) _startServer();
     }
   }
 
   // ========== 系统托盘 ==========
   Future<void> _initTray() async {
-    _tray = SystemTray();
-    final iconPath = p.join(_appDir, 'chrome-extension', 'icons', 'icon16.png');
-    if (!File(iconPath).existsSync()) return;
-    await _tray!.initSystemTray(title: '视频发布助手', iconPath: iconPath);
+    final tray = SystemTray();
+    try {
+      if (!await tray.initSystemTray(title: '视频发布助手', iconPath: 'windows/runner/resources/app_icon.ico')) return;
+    } on Exception {
+      return;
+    }
+    _tray = tray;
+    await windowManager.setPreventClose(true);
 
     final menu = Menu();
     await menu.buildFrom([
@@ -145,7 +146,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
   }
 
   Future<void> _doQuit() async {
-    _stopServer();
+    if (_server != null) await _stopServer();
     await _tray?.destroy();
     exit(0);
   }
@@ -177,20 +178,18 @@ class _HomePageState extends State<HomePage> with WindowListener {
 
   // ========== 文件释放 ==========
   Future<void> _ensureBundled() async {
-    final exeDir = p.dirname(File(Platform.resolvedExecutable).absolute.path);
-    final flutterAssetsDir = p.join(exeDir, 'data', 'flutter_assets', 'assets');
-    if (!Directory(flutterAssetsDir).existsSync()) return;
-    for (final assetPath in _bundledFiles) {
-      if (!assetPath.startsWith('assets/')) continue;
-      final relativePath = assetPath.substring(7);
-      final srcFile = File(p.join(flutterAssetsDir, relativePath));
-      final destFile = File(p.join(_appDir, relativePath));
-      if (!destFile.existsSync()) {
-        try {
-          if (!srcFile.existsSync()) continue;
-          await destFile.parent.create(recursive: true);
-          await destFile.writeAsBytes(await srcFile.readAsBytes());
-        } catch (_) {}
+    await Directory(_dataDir).create(recursive: true);
+    final dest = Directory(extDest);
+    final previous = Directory('$extDest.previous');
+    if (!await dest.exists() && await previous.exists()) await previous.rename(dest.path);
+    if (!await File(p.join(extDest, 'manifest.json')).exists()) {
+      await installExtension(Directory(p.join(_assets, 'chrome-extension')), dest);
+    }
+    // 保留直接 flutter build 时通过系统 Node 和 npm 启动的方式。
+    if (!_hasRuntime) {
+      for (final name in ['server.js', 'package.json']) {
+        final dest = File(p.join(serverDir, name));
+        if (!await dest.exists()) await File(p.join(_assets, 'local-server', name)).copy(dest.path);
       }
     }
   }
@@ -198,6 +197,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
   void _refreshEnv() {
     envInstalled = Directory(p.join(serverDir, 'node_modules')).existsSync();
     extInstalled = File(p.join(extDest, 'manifest.json')).existsSync();
+    extVersion = '';
     if (extInstalled) {
       try {
         final j = jsonDecode(File(p.join(extDest, 'manifest.json')).readAsStringSync());
@@ -221,6 +221,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
   }
 
   String _findNode() {
+    if (_hasRuntime) return _bundledNode;
     try {
       final result = Process.runSync('where', ['node']);
       if (result.exitCode == 0) {
@@ -253,7 +254,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
   }
 
   Future<void> _startServer() async {
-    if (serverRunning || serverStarting) return;
+    if (serverRunning || serverStarting || _server != null || _appDir.isEmpty) return;
     final nodePath = _findNode();
     if (nodePath.isEmpty) { if (mounted) setState(() { serverError = '未找到 Node.js'; }); return; }
     if (!File(p.join(serverDir, 'server.js')).existsSync()) {
@@ -261,9 +262,27 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     if (mounted) setState(() { serverStarting = true; serverError = ''; });
     try {
-      await Process.start(nodePath, ['server.js'], workingDirectory: serverDir, mode: ProcessStartMode.detached);
+      final process = await Process.start(nodePath, ['server.js'], workingDirectory: serverDir,
+          environment: _hasRuntime ? {
+            'PORT': '3000',
+            'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
+            'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
+          } : null);
+      _server = process;
+      process.stdout.drain<void>();
+      process.stderr.drain<void>();
+      process.exitCode.then((code) {
+        if (_server != process) return;
+        _server = null;
+        if (mounted) setState(() {
+          serverRunning = false;
+          serverStatus = '服务未运行';
+          if (code != 0) serverError = '服务异常退出，请检查端口 3000 和运行环境';
+        });
+      });
       for (var i = 0; i < 15; i++) {
         await Future.delayed(const Duration(seconds: 1));
+        if (_server != process) break;
         await _checkStatus();
         if (serverRunning) break;
       }
@@ -273,20 +292,19 @@ class _HomePageState extends State<HomePage> with WindowListener {
     if (mounted) setState(() { serverStarting = false; });
   }
 
-  void _stopServer() {
-    try {
-      final result = Process.runSync('netstat', ['-ano']);
-      for (final line in result.stdout.toString().split('\n')) {
-        if (line.contains(':3000') && line.contains('LISTENING')) {
-          final parts = line.trim().split(RegExp(r'\s+'));
-          if (parts.isNotEmpty) {
-            final pid = int.tryParse(parts.last);
-            if (pid != null && pid > 0) Process.runSync('taskkill', ['/F', '/PID', pid.toString()]);
-          }
-        }
-      }
-    } catch (_) {}
-    if (mounted) setState(() { serverRunning = false; serverStatus = '服务已停止'; });
+  Future<void> _stopServer() async {
+    final process = _server;
+    if (process == null) {
+      _showToast('该服务由其他进程启动，请在原处停止');
+      return;
+    }
+    // 只停止本次启动的子进程，避免误杀其他使用相近端口的应用。
+    if (process.kill()) {
+      await process.exitCode;
+      if (mounted) setState(() { serverRunning = false; serverStatus = '服务已停止'; serverError = ''; });
+    } else {
+      await _checkStatus();
+    }
   }
 
   Future<void> _installDeps() async {
@@ -302,7 +320,16 @@ class _HomePageState extends State<HomePage> with WindowListener {
     } catch (e) { _showToast('✗ 安装失败: $e'); }
   }
 
-  Future<void> _installExtension() async { _showToast('✓ 插件已就绪'); _refreshEnv(); }
+  Future<void> _installExtension() async {
+    if (_installing || _appDir.isEmpty) return;
+    setState(() { _installing = true; });
+    try {
+      await installExtension(Directory(p.join(_assets, 'chrome-extension')), Directory(extDest));
+      _refreshEnv();
+      _showToast('✓ 插件已安装，请在 Chrome 重新加载');
+    } catch (e) { _showToast('✗ 安装失败: $e'); }
+    finally { if (mounted) setState(() { _installing = false; }); }
+  }
 
   void _openExtDir() {
     final dir = Directory(extDest).existsSync() ? extDest : _appDir;
@@ -310,64 +337,70 @@ class _HomePageState extends State<HomePage> with WindowListener {
   }
 
   // ========== 更新 ==========
-  Future<void> _autoCheckUpdate() async {
+  Future<void> _autoCheckUpdate({bool manual = false}) async {
     _refreshEnv();
     try {
       final r = await http.get(Uri.parse('https://api.github.com/repos/cxcboss/video-publish-extension/releases/latest')).timeout(const Duration(seconds: 10));
-      if (r.statusCode == 200) {
-        final j = jsonDecode(r.body);
-        final latest = (j['tag_name'] ?? '').toString().replaceFirst('v', '');
-        final cur = extVersion.split('.').map(int.tryParse).toList();
-        final lat = latest.split('.').map(int.tryParse).toList();
-        bool hasUpdate = false;
-        for (var i = 0; i < 3; i++) {
-          final c = i < cur.length ? (cur[i] ?? 0) : 0;
-          final l = i < lat.length ? (lat[i] ?? 0) : 0;
-          if (l > c) { hasUpdate = true; break; } if (l < c) break;
-        }
-        if (hasUpdate && mounted) {
-          setState(() { updateInfo = {'installed': extVersion, 'latest': latest, 'changelog': j['body'] ?? '', 'zipUrl': (j['assets'] as List?)?.isNotEmpty == true ? j['assets'][0]['browser_download_url'] : ''}; });
-        }
+      if (r.statusCode != 200) throw Exception('GitHub HTTP ${r.statusCode}');
+      final j = jsonDecode(utf8.decode(r.bodyBytes));
+      final latest = (j['tag_name'] as String).replaceFirst(RegExp(r'^v'), '');
+      final cur = extVersion.split('.').map(int.tryParse).toList();
+      final lat = latest.split('.').map(int.tryParse).toList();
+      bool hasUpdate = false;
+      for (var i = 0; i < 3; i++) {
+        final c = i < cur.length ? (cur[i] ?? 0) : 0;
+        final l = i < lat.length ? (lat[i] ?? 0) : 0;
+        if (l > c) { hasUpdate = true; break; }
+        if (l < c) break;
       }
-    } catch (_) {}
+      if (!mounted) return;
+      if (hasUpdate) {
+        final url = extensionUrl(j['assets'] as List? ?? [], latest);
+        if (url == null || Uri.tryParse(url)?.scheme != 'https') throw Exception('新版本缺少对应的插件 ZIP');
+        setState(() { updateInfo = {'installed': extVersion, 'latest': latest, 'changelog': j['body'] ?? '', 'zipUrl': url}; });
+      } else if (manual) {
+        _showToast('已是最新版本');
+      }
+    } catch (e) {
+      if (manual && mounted) _showToast('检测更新失败: $e');
+    }
   }
 
   Future<void> _checkUpdate() async {
     setState(() { checkingUpdate = true; });
-    _refreshEnv();
-    await _autoCheckUpdate();
-    if (updateInfo == null) _showToast('已是最新版本');
-    setState(() { checkingUpdate = false; });
+    await _autoCheckUpdate(manual: true);
+    if (mounted) setState(() { checkingUpdate = false; });
   }
 
   Future<void> _doUpdate() async {
-    final url = updateInfo?['zipUrl'];
-    if (url == null || url.isEmpty) return;
-    setState(() { updateInfo = {...?updateInfo, 'updating': true}; });
+    final info = updateInfo;
+    if (info == null || _installing) return;
+    setState(() { _installing = true; info['updating'] = true; });
+    Directory? temp;
     try {
-      final tmpZip = p.join(Directory.systemTemp.path, 'vpe-update.zip');
-      final tmpExtract = p.join(Directory.systemTemp.path, 'vpe-extract');
-      if (File(tmpZip).existsSync()) File(tmpZip).deleteSync();
-      if (Directory(tmpExtract).existsSync()) Directory(tmpExtract).deleteSync(recursive: true);
+      temp = await Directory.systemTemp.createTemp('vpe-update-');
+      final zip = p.join(temp.path, 'extension.zip');
+      final extracted = p.join(temp.path, 'extracted');
       _showToast('正在下载更新...');
-      final r = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 120));
-      File(tmpZip).writeAsBytesSync(r.bodyBytes);
-      _showToast('正在解压...');
-      await Directory(tmpExtract).create(recursive: true);
-      final extractResult = await Process.run('powershell.exe', ['-NoProfile', '-Command', 'Expand-Archive -Path "$tmpZip" -DestinationPath "$tmpExtract" -Force']);
-      if (extractResult.exitCode != 0) throw Exception('解压失败');
-      final srcDir = _findManifestDir(tmpExtract);
-      if (srcDir == null) throw Exception('ZIP 中未找到插件文件');
-      _showToast('正在安装更新...');
-      if (Directory(extDest).existsSync()) Directory(extDest).deleteSync(recursive: true);
-      await _copyDirectory(Directory(srcDir), Directory(extDest));
-      if (File(tmpZip).existsSync()) File(tmpZip).deleteSync();
-      if (Directory(tmpExtract).existsSync()) Directory(tmpExtract).deleteSync(recursive: true);
+      final r = await http.get(Uri.parse(info['zipUrl'])).timeout(const Duration(seconds: 120));
+      if (r.statusCode != 200) throw Exception('下载失败 (HTTP ${r.statusCode})');
+      await File(zip).writeAsBytes(r.bodyBytes);
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        r'Expand-Archive -LiteralPath $env:VPE_ZIP -DestinationPath $env:VPE_DEST -ErrorAction Stop'
+      ], environment: {'VPE_ZIP': zip, 'VPE_DEST': extracted});
+      if (result.exitCode != 0) throw Exception('解压失败');
+      final source = _findManifestDir(extracted);
+      if (source == null) throw Exception('ZIP 中未找到插件文件');
+      await installExtension(Directory(source), Directory(extDest), version: info['latest']);
       _refreshEnv();
       setState(() { updateInfo = null; });
-      _showToast('✓ 更新完成 (v$extVersion)');
+      _showToast('✓ 更新完成 (v$extVersion)，请在 Chrome 重新加载');
     } catch (e) { _showToast('✗ 更新失败: $e'); }
-    setState(() { updateInfo = {...?updateInfo, 'updating': false}; });
+    finally {
+      if (mounted) setState(() { _installing = false; info['updating'] = false; });
+      try { await temp?.delete(recursive: true); } on FileSystemException { /* 系统临时目录 */ }
+    }
   }
 
   String? _findManifestDir(String rootPath) {
@@ -378,17 +411,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
       }
     } catch (_) {}
     return null;
-  }
-
-  Future<void> _copyDirectory(Directory src, Directory dst) async {
-    await dst.create(recursive: true);
-    await for (final entity in src.list()) {
-      final name = p.basename(entity.path);
-      if (name == 'node_modules' || name == '.DS_Store') continue;
-      final dstPath = p.join(dst.path, name);
-      if (entity is File) { await entity.copy(dstPath); }
-      else if (entity is Directory) { await _copyDirectory(entity, Directory(dstPath)); }
-    }
   }
 
   void _showToast(String msg) {
@@ -437,9 +459,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
                 _card(child: Row(children: [
                   Icon(Icons.check_circle_outline, size: 14, color: envInstalled ? Colors.green : Colors.red),
                   const SizedBox(width: 6),
-                  Text(envInstalled ? '服务依赖已安装' : '服务依赖未安装', style: const TextStyle(fontSize: 13)),
+                  Text(envInstalled ? (_hasRuntime ? '已内置 Node.js 和服务依赖' : '服务依赖已安装') : '服务依赖未安装', style: const TextStyle(fontSize: 13)),
                   const Spacer(),
-                  OutlinedButton(onPressed: _installDeps, child: Text(envInstalled ? '重新安装' : '安装环境')),
+                  if (!_hasRuntime) OutlinedButton(onPressed: _installDeps, child: Text(envInstalled ? '重新安装' : '安装环境')),
                 ])),
 
                 _card(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -452,7 +474,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
                   ]),
                   const SizedBox(height: 8),
                   SizedBox(width: double.infinity, child: FilledButton(
-                    onPressed: _installExtension,
+                    onPressed: _installing ? null : _installExtension,
                     child: Text(extInstalled ? '重新安装插件' : '安装插件'),
                   )),
                   const SizedBox(height: 8),

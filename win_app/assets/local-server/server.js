@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 
 const app = express();
-const PORT = parseInt(process.env.PORT, 10) || 3000;
+const PORT = process.env.PORT === '0' ? 0 : parseInt(process.env.PORT, 10) || 3000;
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.webm'];
 const MIME_TYPES = {
@@ -28,6 +28,7 @@ const PAGE_SIZE = 200;
 // 故这两个平台域名在白名单中；该信任边界的残余风险为平台自身存在 XSS，属可接受范围。
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::ffff:127.0.0.1', '::1']);
 const ALLOWED_ORIGIN_HOSTS = new Set(['creator.douyin.com', 'channels.weixin.qq.com']);
 
 function originHostname(origin) {
@@ -36,7 +37,7 @@ function originHostname(origin) {
 
 app.use((req, res, next) => {
   const host = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
-  if (!LOOPBACK_HOSTS.has(host.toLowerCase())) {
+  if (!LOOPBACK_ADDRESSES.has(req.socket.remoteAddress) || !LOOPBACK_HOSTS.has(host.toLowerCase())) {
     return res.status(403).json({ error: '拒绝访问：仅允许本机请求' });
   }
 
@@ -136,7 +137,7 @@ function formatTime(dateStr) {
 }
 
 function groupByDirectory(history) {
-  const groups = {};
+  const groups = Object.create(null);
   history.forEach(record => {
     const dir = record.videoPath || '未知目录';
     if (!groups[dir]) groups[dir] = [];
@@ -169,11 +170,13 @@ const PLATFORM_SVGS = {
 function renderRecord(record) {
   const { cls, text } = statusMeta(record);
   const canRetry = record.status === 'failed' || record.status === 'unknown';
+  const platform = record.platform === 'douyin' ? 'douyin' : 'weixin';
   return `
-    <div class="history-item" data-id="${record.id}" data-platform="${record.platform}" data-date="${new Date(record.publishTime).toDateString()}">
-      <div class="platform-badge ${record.platform}">${PLATFORM_SVGS[record.platform] || PLATFORM_SVGS.weixin}</div>
+    <div class="history-item" data-id="${Number(record.id)}" data-platform="${escapeHtml(record.platform)}" data-date="${new Date(record.publishTime).toDateString()}"
+         data-video-path="${escapeHtml(record.videoPath)}" data-video-name="${escapeHtml(record.videoName)}">
+      <div class="platform-badge ${platform}">${PLATFORM_SVGS[platform]}</div>
       <div class="video-info">
-        <div class="video-name" onclick="playVideo('${escapeHtml(record.videoPath || '')}', '${escapeHtml(record.videoName || '')}')" title="${escapeHtml(record.videoName)}">${escapeHtml(record.videoName)}</div>
+        <div class="video-name" data-action="play" title="${escapeHtml(record.videoName)}">${escapeHtml(record.videoName)}</div>
         <div class="video-meta">
           <span>${record.platform === 'douyin' ? '抖音' : '视频号'}</span>
           <span>${formatDate(record.publishTime)} ${formatTime(record.publishTime)}</span>
@@ -187,13 +190,13 @@ function renderRecord(record) {
         <span class="status-badge ${cls}">${STATUS_SVGS[cls]}${text}</span>
       </div>
       <div class="action-btns">
-        <button class="action-btn" onclick="playVideo('${escapeHtml(record.videoPath || '')}', '${escapeHtml(record.videoName || '')}')" title="播放">
+        <button class="action-btn" data-action="play" title="播放">
           <svg viewBox="0 0 24 24" stroke-width="2"><polygon points="5,3 19,12 5,21"/></svg>
         </button>
-        ${canRetry ? `<button class="action-btn retry" onclick="addRetry('${escapeHtml(record.videoPath || '')}', '${escapeHtml(record.videoName || '')}')" title="加入重发队列">
+        ${canRetry ? `<button class="action-btn retry" data-action="retry" title="加入重发队列">
           <svg viewBox="0 0 24 24" stroke-width="2" fill="none"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 102.13-9.36L1 10"/></svg>
         </button>` : ''}
-        <button class="action-btn danger" onclick="deleteRecord(${record.id})" title="删除">
+        <button class="action-btn danger" onclick="deleteRecord(${Number(record.id)})" title="删除">
           <svg viewBox="0 0 24 24" stroke-width="2"><polyline points="3,6 5,6 21,6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
         </button>
       </div>
@@ -498,6 +501,15 @@ app.get('/', (req, res) => {
         if (response.ok) location.reload(); else alert('删除失败');
       } catch (e) { alert('删除失败: ' + e.message); }
     }
+
+    // 路径保留在属性中，避免 Windows 反斜杠和文件名引号被当成脚本。
+    document.getElementById('historyList').addEventListener('click', event => {
+      const button = event.target.closest('[data-action]');
+      if (!button) return;
+      const { videoPath, videoName } = button.closest('.history-item').dataset;
+      if (button.dataset.action === 'play') playVideo(videoPath, videoName);
+      if (button.dataset.action === 'retry') addRetry(videoPath, videoName);
+    });
 
     async function addRetry(videoPath, videoName) {
       try {

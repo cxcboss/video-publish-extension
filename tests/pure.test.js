@@ -48,7 +48,8 @@ test('calculateScheduledTime: 后续视频在基准时间上累加 40~88 分钟'
 });
 
 test('calculateScheduledTime: 无基准时间时首个视频在 5~15 分钟后', () => {
-  const now = Date.now();
+  // 扩展生成的时间只有分钟精度，比较时也对齐到当前分钟。
+  const now = Math.floor(Date.now() / 60000) * 60000;
   const t = P.calculateScheduledTime(0, true, null);
   const diffMin = (new Date(t.replace(' ', 'T')) - now) / 60000;
   assert.ok(diffMin >= 5 && diffMin <= 15, `应在 5~15 分钟，实际 ${diffMin}`);

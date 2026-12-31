@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const SERVER_DIR = path.join(__dirname, '..', 'local-server');
+const SERVER_DIR = process.env.VPE_TEST_SERVER_DIR || path.join(__dirname, '..', 'local-server');
 
 let child = null;
 let port = 0;
@@ -173,4 +173,16 @@ test('重发队列：POST 去重 → GET → DELETE', async () => {
   assert.strictEqual(del.status, 200);
   const empty = (await (await fetch(`${baseUrl()}/api/retry-queue`)).json()).items;
   assert.strictEqual(empty.length, 0);
+});
+
+test('历史页保留 Windows 路径和带引号的文件名，不拼到点击脚本里', async () => {
+  const record = { videoPath: "C:\\Users\\测试\\Tom's", videoName: "A&B's.mp4", status: 'failed' };
+  await fetch(`${baseUrl()}/api/publish-record`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record)
+  });
+  const html = await (await fetch(`${baseUrl()}/`)).text();
+  assert.ok(html.includes('data-video-path="C:\\Users\\测试\\Tom&#39;s"'));
+  assert.ok(html.includes('data-video-name="A&amp;B&#39;s.mp4"'));
+  assert.ok(html.includes('data-action="retry"'));
+  assert.doesNotMatch(html, /onclick="(?:playVideo|addRetry)\(/);
 });

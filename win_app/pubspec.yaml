@@ -23,6 +23,7 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
+    - windows/runner/resources/app_icon.ico
     - assets/chrome-extension/manifest.json
     - assets/chrome-extension/background/background.js
     - assets/chrome-extension/content/douyin.js

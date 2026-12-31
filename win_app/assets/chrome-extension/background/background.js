@@ -1,4 +1,4 @@
-importScripts('shared/pure.js');
+importScripts('../shared/pure.js');
 
 // ========== 常量与持久化键 ==========
 
@@ -462,7 +462,7 @@ async function handlePublishTimeout() {
   const stage = publishState.stage;
 
   // ── 分支 A：已点击发布（clicked/verifying）→ 绝不自动重试，延长验证等待 ──
-  if (STAGE_CLICKED_OR_AFTER.includes(stage)) {
+  if (publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(stage)) {
     if (!publishState.verifyWaited) {
       publishState.verifyWaited = true;
       _doneLock = false;
@@ -497,12 +497,13 @@ async function handlePublishTimeout() {
   // ── 分支 B：安全阶段（idle/loading/uploading/filling）→ abort + 重试 ──
   console.log(`[BG] 阶段停滞超时 (stage=${stage}, retries=${retries}, max=${max})`);
 
-  // ★ 竞态防护：abort 前 ping 内容脚本，确认它还没点击发布
-  // （clicked 阶段消息可能尚在途中，此时 abort 会导致重复发布）
+  // ping 与 abort 之间也可能点下发布，两个响应都要检查。
   const tabId = publishState.targetTabId;
-  try {
-    const r = await chrome.tabs.sendMessage(tabId, { action: 'ping' });
-    if (r?.clicked) {
+  for (const action of ['ping', 'abortPublish']) {
+    let response;
+    try { response = await chrome.tabs.sendMessage(tabId, { action }); } catch (_) {}
+    if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
+    if (response?.clicked || publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) {
       console.log('[BG] 内容脚本已点击发布（消息竞态），放弃 abort，转入验证等待');
       publishState.stage = 'clicked';
       publishState.clickedPublish = true;
@@ -510,10 +511,8 @@ async function handlePublishTimeout() {
       startPublishTimeout();
       return;
     }
-  } catch (_) {}
+  }
 
-  // 立即中止内容脚本 + 设置 storage 标志
-  try { await chrome.tabs.sendMessage(tabId, { action: 'abortPublish' }); } catch (_) {}
   await setAbortFlag();
 
   // 等待一小段时间让内容脚本处理 abort
@@ -620,7 +619,8 @@ async function handlePublishCompleted(message) {
 
   // ★ 失败自动重试：未点击发布（安全阶段，clicked=false）的明确失败 → 自动重试
   // （已点击发布后的失败/未知 → 不重试，防止重复发布，直接记录）
-  if (status === 'failed' && !message.clicked) {
+  if (status === 'failed' && !message.clicked && !publishState.clickedPublish &&
+      !STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) {
     const retries = publishState.retryCounts[idx] || 0;
     const max = publishState.settings.maxRetries || 1;
     if (publishState.settings.autoRetry && retries < max) {
@@ -817,13 +817,21 @@ async function savePublishRecord(record) {
         if (remain > 2000) {
           try { chrome.alarms.create(TIMEOUT_ALARM, { when: publishState.timeoutDeadline }); } catch (_) {}
         } else {
-          handlePublishTimeout();
+          handlePublishTimeout().catch(() => {});
         }
       } else {
         startPublishTimeout();
       }
     } else if (publishState.currentIndex < publishState.videos.length) {
-      scheduleNextVideo(2000);
+      if (publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) {
+        // 恢复时原标签页已关闭，无法确认结果，不得重新提交同一条视频。
+        await handlePublishCompleted({
+          videoIndex: publishState.currentIndex, status: 'unknown',
+          error: '已点击发布，原标签页已关闭，请人工确认'
+        });
+      } else {
+        scheduleNextVideo(2000);
+      }
     }
 
     console.log('[BG] 已从会话恢复发布状态 (index=', publishState.currentIndex, ', stage=', publishState.stage, ')');

@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "AIVideoPublisher",
             path: "Sources"
+        ),
+        .testTarget(
+            name: "AIVideoPublisherTests",
+            dependencies: ["AIVideoPublisher"],
+            path: "Tests"
         )
     ]
 )

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --test ../tests/pure.test.js ../tests/server.test.js"
+    "test": "node --test ../tests/background.test.js ../tests/pure.test.js ../tests/server.test.js"
   },
   "dependencies": {
     "express": "^4.18.2"
