@@ -112,6 +112,20 @@
       </div>
     </div>
 
+    <!-- 自定义活动 -->
+    <div class="section compact section-controls">
+      <label class="toggle-label">
+        <input type="checkbox" id="custom-activity-enabled" aria-controls="custom-activity-wrap">
+        <span class="toggle-switch"></span>
+        <span>自定义活动</span>
+      </label>
+      <div id="custom-activity-wrap" class="hidden">
+        <input id="custom-activity" type="text" aria-label="活动名称" aria-describedby="activity-hint"
+          placeholder="输入活动名称或星图任务名" autocomplete="off">
+        <div class="hint" id="activity-hint">整批视频都用这个名称搜索，文件名可以保留编号。</div>
+      </div>
+    </div>
+
     <!-- 视频目录 -->
     <div class="section compact section-controls">
       <div class="path-row">

@@ -6,13 +6,13 @@
  * 主要功能：
  * 1. 自动上传视频文件
  * 2. 自动填写默认或自定义话题
- * 3. 自动选择活动（如果文件名包含"原创"则跳过）
+ * 3. 按自定义名称或文件名自动选择活动
  * 4. 自动设置定时发布
  * 5. 自动声明原创
  * 6. 自动点击发布
  * 
  * 关键规则：
- * - 文件名包含"原创"：跳过活动选择
+ * - 关闭自定义活动时，文件名包含"原创"会跳过活动选择
  * - 多视频发布：第二个及后续视频自动定时发布
  * 
  * 【警告】核心函数已标记，请勿随意修改！
@@ -323,14 +323,14 @@ class WeixinPublisher {
     if (this.aborted) return;
 
     // ── 选择活动 ──
-    const videoNameHasOriginal = video.name.includes('原创');
-    if (videoInfo.activityName && !videoNameHasOriginal) {
-      step(`选择活动: ${videoInfo.activityName}`);
+    const activityName = VPEPure.customActivityName(settings) ?? (videoInfo.isOriginal ? null : videoInfo.activityName);
+    if (activityName) {
+      step(`选择活动: ${activityName}`);
       progress('选择活动...');
-      const actOk = await this.joinActivity(videoInfo.activityName);
+      const actOk = await this.joinActivity(activityName);
       step(`活动选择${actOk ? '成功' : '失败'}`);
       if (this.aborted) return;
-    } else if (videoNameHasOriginal) {
+    } else if (videoInfo.isOriginal) {
       console.log('[视频号发布助手] 视频文件名包含"原创"，跳过活动选择');
     }
 

@@ -63,13 +63,15 @@ class PopupController {
       document.getElementById('schedule-time-wrap').classList.toggle('hidden', !e.target.checked);
       this.updateScheduleHint();
     });
-    document.getElementById('custom-topics-enabled').addEventListener('change', (e) => {
-      document.getElementById('custom-topics-wrap').classList.toggle('hidden', !e.target.checked);
-      chrome.storage.local.set({ customTopicsEnabled: e.target.checked }).catch(console.error);
-    });
-    document.getElementById('custom-topics').addEventListener('input', (e) => {
-      chrome.storage.local.set({ customTopics: e.target.value }).catch(console.error);
-    });
+    for (const [id, key] of [['custom-topics', 'customTopics'], ['custom-activity', 'customActivity']]) {
+      document.getElementById(id + '-enabled').addEventListener('change', (e) => {
+        document.getElementById(id + '-wrap').classList.toggle('hidden', !e.target.checked);
+        chrome.storage.local.set({ [key + 'Enabled']: e.target.checked }).catch(console.error);
+      });
+      document.getElementById(id).addEventListener('input', (e) => {
+        chrome.storage.local.set({ [key]: e.target.value }).catch(console.error);
+      });
+    }
     document.getElementById('auto-retry').addEventListener('change', (e) => {
       document.getElementById('retry-options').classList.toggle('hidden', !e.target.checked);
     });
@@ -110,13 +112,17 @@ class PopupController {
   async loadSettings() {
     try {
       const r = await chrome.storage.local.get([
-        'videoPath', 'customTopicsEnabled', 'customTopics', 'scheduledPublish', 'scheduleTime',
+        'videoPath', 'scheduledPublish', 'scheduleTime',
+        'customTopicsEnabled', 'customTopics', 'customActivityEnabled', 'customActivity',
         'autoRetry', 'maxRetries', 'timeoutSeconds', 'serverPort'
       ]);
       if (r.videoPath) { document.getElementById('video-path').value = r.videoPath; this.videoPath = r.videoPath; this.loadVideos(r.videoPath); }
       document.getElementById('custom-topics-enabled').checked = r.customTopicsEnabled === true;
       document.getElementById('custom-topics-wrap').classList.toggle('hidden', r.customTopicsEnabled !== true);
       if (typeof r.customTopics === 'string') document.getElementById('custom-topics').value = r.customTopics;
+      document.getElementById('custom-activity-enabled').checked = r.customActivityEnabled === true;
+      document.getElementById('custom-activity-wrap').classList.toggle('hidden', r.customActivityEnabled !== true);
+      if (typeof r.customActivity === 'string') document.getElementById('custom-activity').value = r.customActivity;
       if (r.scheduledPublish) { document.getElementById('scheduled-publish').checked = true; document.getElementById('schedule-time-wrap').classList.remove('hidden'); }
       if (r.scheduleTime) document.getElementById('schedule-time').value = r.scheduleTime;
       else this.setDefaultScheduleTime();
@@ -479,6 +485,14 @@ class PopupController {
       topicsInput.focus();
       return;
     }
+    const customActivityEnabled = document.getElementById('custom-activity-enabled').checked;
+    const activityInput = document.getElementById('custom-activity');
+    const customActivity = customActivityEnabled ? activityInput.value.trim() : '';
+    if (customActivityEnabled && !customActivity) {
+      this.updateStatus('请填写活动名称或关闭开关');
+      activityInput.focus();
+      return;
+    }
 
     await this.saveSettings();
     this.setPublishButtonState(true);
@@ -498,6 +512,7 @@ class PopupController {
 
     const settings = {
       customTopicsEnabled, customTopics,
+      customActivityEnabled, customActivity,
       scheduledPublish: document.getElementById('scheduled-publish').checked,
       scheduleTime: document.getElementById('schedule-time').value,
       autoRetry: document.getElementById('auto-retry').checked,

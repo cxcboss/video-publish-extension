@@ -23,6 +23,9 @@ module.exports = async function testTopicFields(context, extension) {
       root.innerHTML = '<div contenteditable="true" data-placeholder="话题" style="width:480px;height:96px;white-space:pre-wrap"></div>';
       const field = root.firstElementChild;
       const calls = [];
+      const searches = [];
+      let originalCount = 0;
+      const search = name => { searches.push(name); return false; };
       let scheduled = false;
       const noop = () => {};
       const input = document.querySelector('input');
@@ -31,7 +34,8 @@ module.exports = async function testTopicFields(context, extension) {
         overrides: {}, notifyProgress: noop, reportStage: noop, reportPublishDone: noop,
         delay: noop, waitForDomReady: noop, waitForPageReady: noop, waitForUploadComplete: () => true,
         findUploadInputInDocument: () => input, getVideoFile: () => new File(['video'], '测试.mp4'),
-        setLocationNone: noop, joinActivity: () => true, selectStarTask: () => true,
+        setLocationNone: noop, joinActivity: search, selectStarTask: search,
+        declareOriginal: () => { originalCount++; return true; },
         getScheduledTime: () => '2030-01-01 12:00', closeAllPickers: noop,
         setScheduledPublish: () => { scheduled = true; },
         clickPublish: (...args) => { calls.push([field.innerText.trimEnd(), scheduled, args[3]]); return true; },
@@ -43,25 +47,44 @@ module.exports = async function testTopicFields(context, extension) {
         const settings = { customTopicsEnabled: enabled, customTopics: custom, scheduledPublish: enabled, scheduleTime: '2030-01-01T12:00' };
         await p.publishSingleVideo({ name }, settings, '/test', 0, 1);
       }
+      const manual = { customActivityEnabled: true, customActivity: '  夏日活动推广  ' };
+      for (const [name, settings] of [
+        ['01-小游戏-原活动.mp4', { ...manual, customActivityEnabled: false }],
+        ['002普通.mp4', manual],
+        ['小游戏-不同的活动.mp4', { ...manual, customTopicsEnabled: true, customTopics: custom }],
+        ['003原创.mp4', manual]
+      ]) {
+        field.textContent = '';
+        await p.publishSingleVideo({ name }, settings, '/test', 0, 1);
+      }
       if (platform === 'weixin') {
         field.textContent = '';
         await p.doUpload(input, { videos: [{ name: '123.mp4' }], videoIndex: 0, totalVideos: 1,
-          settings: { customTopicsEnabled: true, customTopics: custom } });
+          settings: { ...manual, customTopicsEnabled: true, customTopics: custom } });
       }
       field.remove();
       let stopped = false;
       try {
         await p.publishSingleVideo({ name: '测试.mp4' }, { customTopicsEnabled: true, customTopics: custom }, '/test', 0, 1);
       } catch (err) { stopped = /未找到自定义话题/.test(err.message); }
-      return { calls, stopped, focused: document.hasFocus(), hidden: document.hidden };
+      return { calls, searches, originalCount, stopped, focused: document.hasFocus(), hidden: document.hidden };
     }, { platform, custom });
     assert.equal(results.focused, false);
     assert.equal(results.stopped, true);
-    assert.deepEqual(results.calls.map(r => r[0]), platform === 'douyin'
-      ? [defaultText, '#抖音小游戏', custom] : [defaultText, defaultText, custom, custom]);
+    const taskText = platform === 'douyin' ? '#抖音小游戏' : defaultText;
+    const texts = [defaultText, taskText, custom, defaultText, taskText, custom, taskText];
+    const searches = ['测试', '测试'];
+    if (platform === 'weixin') {
+      texts.push(custom);
+      searches.push('原活动');
+      assert.equal(results.originalCount, 1);
+    }
+    searches.push(...Array(platform === 'douyin' ? 3 : 4).fill('夏日活动推广'));
+    assert.deepEqual(results.searches, searches);
+    assert.deepEqual(results.calls.map(r => r[0]), texts);
     assert.equal(results.calls[2][1], true);
     if (platform === 'weixin') assert.equal(results.calls[2][2], true);
-    console.log(platform, '失焦状态下填写默认、星图和自定义话题通过，页面隐藏状态', results.hidden);
+    console.log(platform, '已验证失焦页面、活动搜索名、话题及未匹配时的原有行为，页面隐藏状态', results.hidden);
     await other.close();
     await page.close();
   }

@@ -23,6 +23,21 @@ test('parseWeixinVideoName: 活动名与原创标记', () => {
   assert.deepStrictEqual(P.parseWeixinVideoName('普通视频.mp4'), { activityName: null, isOriginal: false });
 });
 
+test('自定义活动关闭时保留两个平台原有的编号处理规则', () => {
+  assert.strictEqual(P.customActivityName({ customActivity: '不应使用' }), null);
+  for (const file of ['01-小游戏-开心消消乐.mp4', '002小游戏-开心消消乐.mp4']) {
+    assert.strictEqual(P.parseTaskFromName(file), null);
+    assert.strictEqual(P.parseWeixinVideoName(file).activityName, '开心消消乐');
+  }
+  assert.strictEqual(P.parseTaskFromName('小游戏-开心消消乐-01.mp4').searchTerm, '开心消消乐-01');
+});
+
+test('自定义活动只修剪首尾空白，不解析推广后缀，不允许空白输入', () => {
+  const settings = { customActivityEnabled: true, customActivity: '  暑假 2026-新推广  ' };
+  assert.strictEqual(P.customActivityName(settings), '暑假 2026-新推广');
+  assert.throws(() => P.customActivityName({ ...settings, customActivity: '   ' }), /请填写活动名称/);
+});
+
 test('旧队列和已关闭的自定义话题沿用五个默认话题，星图任务单独处理', () => {
   const normal = '#动画 #奇葩游戏 #游戏视频 #小游戏 #休闲游戏';
   for (const settings of [undefined, {}, { customTopicsEnabled: false, customTopics: '#旧输入' }]) {

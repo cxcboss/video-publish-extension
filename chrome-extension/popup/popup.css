@@ -110,11 +110,12 @@ body {
 
 .hint { font-size: 10px; color: var(--text-3); margin-top: 4px; line-height: 1.4; }
 
-#custom-topics-enabled { display: block; position: absolute; opacity: 0; width: 1px; height: 1px; }
-#custom-topics-enabled:focus-visible + .toggle-switch { outline: 2px solid var(--text); outline-offset: 2px; }
-#custom-topics { width: 100%; min-height: 56px; line-height: 1.5; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 11px; background: var(--bg-input); color: var(--text); resize: vertical; outline: none; font-family: inherit; }
-#custom-topics::placeholder { color: var(--text-3); }
-#custom-topics:focus { border-color: var(--text-3); }
+#custom-topics-enabled, #custom-activity-enabled { display: block; position: absolute; opacity: 0; width: 1px; height: 1px; }
+#custom-topics-enabled:focus-visible + .toggle-switch, #custom-activity-enabled:focus-visible + .toggle-switch { outline: 2px solid var(--text); outline-offset: 2px; }
+#custom-topics, #custom-activity { width: 100%; line-height: 1.5; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 12px; background: var(--bg-input); color: var(--text); outline: none; font-family: inherit; }
+#custom-topics { min-height: 56px; resize: vertical; }
+#custom-topics::placeholder, #custom-activity::placeholder { color: var(--text-3); }
+#custom-topics:focus, #custom-activity:focus { border-color: var(--text-3); }
 
 .path-row { display: flex; gap: 6px; }
 .path-row input { min-width: 0; }

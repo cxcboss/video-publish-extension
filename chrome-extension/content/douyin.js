@@ -129,8 +129,7 @@ class DouyinPublisher {
     await this.delay(1500);
     if (this.aborted) return;
 
-    // 解析文件名，提取星图任务名（格式：小游戏-xxx.mp4）
-    const taskInfo = this.parseTaskFromName(video.name);
+    const taskName = VPEPure.customActivityName(settings) ?? this.parseTaskFromName(video.name)?.searchTerm;
 
     // 步骤2: 查找上传入口并上传视频
     this.notifyProgress('查找上传入口...', idx, totalVideos);
@@ -171,10 +170,10 @@ class DouyinPublisher {
       if (this.aborted) return;
     }
 
-    // 步骤4: 选择星图任务（文件名含"小游戏-"前缀时触发）
-    if (taskInfo) {
+    // 步骤4: 选择星图任务
+    if (taskName) {
       this.notifyProgress('选择星图任务...', idx, totalVideos);
-      const taskOk = await this.selectStarTask(taskInfo.searchTerm);
+      const taskOk = await this.selectStarTask(taskName);
       step(`星图任务${taskOk ? '选择成功' : '选择失败'}`);
       await this.delay(500);
       if (this.aborted) return;
@@ -182,7 +181,7 @@ class DouyinPublisher {
 
     // 步骤5: 沿用原话题输入框及主编辑器兜底。
     this.reportStage('filling', videoIndex);
-    const topicText = VPEPure.topicText(settings, !!taskInfo);
+    const topicText = VPEPure.topicText(settings, !!taskName);
     this.notifyProgress('填写话题标签...', idx, totalVideos);
     if (!await this.fillTopics(topicText)) {
       await this.delay(500);

@@ -53,6 +53,11 @@ async function main() {
     assert.deepEqual(await page.evaluate(() => chrome.runtime.getManifest().host_permissions),
       ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'http://localhost:3000/*', 'http://127.0.0.1:3000/*']);
     const toggle = page.locator('#custom-topics-enabled + .toggle-switch');
+    const activityToggle = page.locator('#custom-activity-enabled + .toggle-switch');
+    assert.equal(await page.isChecked('#custom-activity-enabled'), false);
+    assert.equal(await page.isVisible('#custom-activity'), false);
+    await activityToggle.click();
+    await page.fill('#custom-activity', '夏日推广');
     await toggle.click();
     const text = '原样输入  #游戏\n#新话题';
     await page.fill('#custom-topics', text);
@@ -60,11 +65,16 @@ async function main() {
     await page.reload();
     await page.waitForSelector('#custom-topics');
     assert.equal(await page.inputValue('#custom-topics'), text);
+    assert.equal(await page.inputValue('#custom-activity'), '夏日推广');
+    assert.equal(await page.isChecked('#custom-activity-enabled'), true);
     await toggle.click();
     assert.equal(await page.isVisible('#custom-topics'), false);
     await toggle.click();
     // Linux 或旧服务无法打开系统窗口时，自动使用内置浏览。
+    const pickerResponse = page.waitForResponse(response =>
+      response.url().endsWith('/api/choose-directory') && response.request().method() === 'POST');
     await page.click('#browse-btn');
+    assert.equal((await pickerResponse).status(), 501, '本地服务应接受扩展请求，但测试机没有系统选择器');
     await page.waitForSelector('#dir-mask');
     await page.click('#dir-close');
     await page.click('#retry-banner-btn');
@@ -89,6 +99,9 @@ async function main() {
       const request = window.fetch;
       window.fetch = (url, opts) => {
         if (!url.endsWith('/api/choose-directory')) return request(url, opts);
+        if (window.delayPicker) return new Promise(resolve => {
+          window.finishPicker = path => resolve(Response.json({ path }));
+        });
         return Promise.resolve(Response.json({ path: window.testPath ?? null }));
       };
     });
@@ -99,27 +112,45 @@ async function main() {
     await page.click('#browse-btn');
     await page.waitForFunction(() => document.querySelectorAll('#video-list input:checked').length === 2);
     assert.equal(await page.inputValue('#video-path'), path.join(root, '目录二'));
+    await page.evaluate(() => { window.delayPicker = true; });
+    await page.click('#browse-btn');
+    await page.waitForFunction(() => !!window.finishPicker);
+    assert.equal(await page.isDisabled('#browse-btn'), true);
+    await page.click('#browse-local');
+    await page.waitForSelector('#dir-mask');
+    await page.evaluate(dir => window.finishPicker(dir), path.join(root, '目录一'));
+    await page.click('#dir-close');
+    assert.equal(await page.inputValue('#video-path'), path.join(root, '目录二'));
     await page.click('#douyin-btn');
     await page.fill('#custom-topics', '   ');
     await page.click('#publish-btn');
     assert.match(await page.textContent('#status-text'), /请填写自定义话题/);
     assert.equal(await page.evaluate(() => window.testFlow), undefined);
     await page.fill('#custom-topics', text);
+    await page.fill('#custom-activity', '   ');
+    await page.click('#publish-btn');
+    assert.match(await page.textContent('#status-text'), /请填写活动名称/);
+    assert.equal(await page.evaluate(() => window.testFlow), undefined);
+    await page.fill('#custom-activity', ' 夏日推广 ');
     await page.click('#publish-btn');
     await page.waitForFunction(() => !!window.testFlow);
     const settings = await page.evaluate(() => window.testFlow.settings);
     assert.equal(settings.customTopics, text);
     assert.equal(settings.customTopicsEnabled, true);
+    assert.equal(settings.customActivityEnabled, true);
+    assert.equal(settings.customActivity, '夏日推广');
     assert.equal('aiKey' in settings || 'autoGenerate' in settings, false);
     await page.click('#publish-btn');
     await page.waitForFunction(() => document.querySelector('#status-text').textContent === '已停止');
     assert.equal(await page.locator('#video-list input:checked').count(), 1);
     assert.match(await page.innerText('#publish-queue'), /未发布/);
     await toggle.click();
+    await activityToggle.click();
     await page.evaluate(() => { delete window.testFlow; });
     await page.click('#publish-btn');
     await page.waitForFunction(() => !!window.testFlow);
     assert.equal(await page.evaluate(() => window.testFlow.settings.customTopics), '');
+    assert.equal(await page.evaluate(() => window.testFlow.settings.customActivity), '');
     await page.click('#publish-btn');
     assert.deepEqual(errors, []);
     await require('./topic-fields.cjs')(context, extension);

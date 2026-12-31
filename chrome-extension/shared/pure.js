@@ -48,7 +48,15 @@
     return result;
   }
 
-  // 保留换行、空格和 #。仅在抖音原有的星图任务分支使用单独的默认话题。
+  // 手动填写的是完整搜索词，不套用文件名中的前缀、扩展名或“推广”后缀规则。
+  function customActivityName(settings) {
+    if (settings?.customActivityEnabled !== true) return null;
+    const name = settings.customActivity;
+    if (typeof name !== 'string' || !name.trim()) throw new Error('请填写活动名称或关闭开关');
+    return name.trim();
+  }
+
+  // 保留换行、空格和 #。仅在抖音星图任务分支使用单独的默认话题。
   function topicText(settings, hasStarTask = false) {
     if (settings?.customTopicsEnabled === true) {
       const text = settings.customTopics;
@@ -101,6 +109,7 @@
     MIME_BY_EXT,
     parseTaskFromName,
     parseWeixinVideoName,
+    customActivityName,
     topicText,
     calculateScheduledTime,
     waitSecondsForFileSize,
