@@ -41,8 +41,8 @@ module.exports = async function testHistory(context, base, videoPath) {
     const fits = await page.evaluate(() => {
       const panel = document.querySelector('#power-panel').getBoundingClientRect();
       const cancel = document.querySelector('#cancel-power').getBoundingClientRect();
-      return panel.top === 0 && panel.height >= innerHeight / 2 && panel.width === innerWidth &&
-        cancel.width >= 150 && cancel.height >= 40 && cancel.bottom <= innerHeight && document.body.scrollWidth <= innerWidth;
+      return panel.top === 0 && panel.height >= innerHeight / 2 && panel.width === document.documentElement.clientWidth &&
+        cancel.width >= 150 && cancel.height >= 40 && cancel.bottom <= innerHeight && document.body.scrollWidth <= document.documentElement.clientWidth;
     });
     assert.ok(fits, '上半屏倒计时或按钮布局异常 ' + width + 'x' + height);
   }
