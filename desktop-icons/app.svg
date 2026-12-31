@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-124 -124 1272 1272">
+  <title>AI 视频发布助手</title>
+  <defs>
+    <linearGradient id="jade" x1=".17" y1="0" x2=".82" y2="1">
+      <stop stop-color="#46e985"/>
+      <stop offset=".3" stop-color="#00c976"/>
+      <stop offset=".6" stop-color="#00ac70"/>
+      <stop offset="1" stop-color="#006765"/>
+    </linearGradient>
+    <radialGradient id="mint" cx=".064" cy=".006" r=".7">
+      <stop stop-color="#b6ff98"/>
+      <stop offset=".42" stop-color="#84ff8b" stop-opacity=".56"/>
+      <stop offset="1" stop-color="#25e884" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".24" y2="1">
+      <stop stop-color="#e0ffd8" stop-opacity=".72"/>
+      <stop offset=".25" stop-color="#7affb2" stop-opacity=".23"/>
+      <stop offset=".8" stop-color="#014139" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#013c3f" stop-opacity=".42"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1=".17" x2=".11" y2="1">
+      <stop stop-color="#aec6be"/>
+      <stop offset=".32" stop-color="#edf4f1"/>
+      <stop offset=".52" stop-color="white"/>
+      <stop offset=".78" stop-color="#f9fcfb"/>
+      <stop offset="1" stop-color="#c3dbd2"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1=".43" y1=".26" x2=".58" y2=".87">
+      <stop stop-color="white"/>
+      <stop offset=".55" stop-color="#fcfefe"/>
+      <stop offset=".77" stop-color="#eff5f5"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="wing" gradientUnits="userSpaceOnUse" x1="259" y1="695" x2="440" y2="816">
+      <stop stop-color="#53d28d"/>
+      <stop offset=".46" stop-color="#b0efd1"/>
+      <stop offset="1" stop-color="#f8fffe" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-.4" y="-.4" width="1.8" height="1.8">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <path id="tile" d="M315 0H709C822 0 876 10 929 51C1001 108 1024 166 1024 315V709C1024 822 1014 876 973 929C916 1001 858 1024 709 1024H315C202 1024 148 1014 95 973C23 916 0 858 0 709V315C0 202 10 148 51 95C108 23 166 0 315 0Z"/>
+    <path id="loop" fill-rule="evenodd" d="M251 710V338C251 226 349 164 444 216L757 393C858 450 858 570 761 628L443 810C373 850 294 849 199 797C162 777 132 751 115 723Q178 725 251 710ZM386 331V682L684 525Q702 512 684 499Z"/>
+    <path id="spark" d="M799 173C814 237 824 246 886 261Q897 264 886 267C824 282 814 291 799 355Q796 366 793 355C778 291 768 282 706 267Q695 264 706 261C768 246 778 237 793 173Q796 162 799 173Z"/>
+  </defs>
+
+  <use id="base-shadow" href="#tile" fill="#001c1a" opacity=".24" transform="translate(0 21)" filter="url(#shadow)"/>
+  <use href="#tile" fill="url(#jade)"/>
+  <use href="#tile" fill="url(#mint)"/>
+  <use id="edge" href="#tile" fill="none" stroke="url(#rim)" stroke-width="8" transform="translate(4 4) scale(.9921875)"/>
+  <g id="depth" fill="#003c29" opacity=".5" filter="url(#shadow)" transform="translate(5 30)">
+    <use href="#loop"/>
+    <use href="#spark"/>
+  </g>
+  <use href="#loop" fill="url(#ribbon)"/>
+  <g id="details">
+    <path fill="url(#fold)" d="M251 385C266 326 324 299 386 331V682Q326 701 251 710Z"/>
+    <path fill="url(#wing)" d="M199 797C259 807 337 710 445 651L605 567L634 700L443 810C373 850 294 849 199 797Z"/>
+  </g>
+  <use href="#spark" fill="white"/>
+</svg>

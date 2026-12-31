@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $release = 'win_app\build\windows\x64\runner\Release'
-$version = (Get-Content -Raw -Encoding utf8 chrome-extension\manifest.json | ConvertFrom-Json).version
+$version = (Get-Content -Raw -Encoding utf8 desktop-release.json | ConvertFrom-Json).version
 
 # 随应用分发 VC++ 运行库，避免要求用户先安装 Visual Studio。
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -26,6 +26,20 @@ $assets = "$installed\data\flutter_assets\assets"
 foreach ($file in 'win_app.exe','flutter_windows.dll','msvcp140.dll','data\app.so','node.exe','data\flutter_assets\assets\chrome-extension\manifest.json') {
     if (!(Test-Path "$installed\$file")) { throw "Missing file: $file" }
 }
+$icon = 'windows\runner\resources\app_icon.ico'
+$tray = "$installed\data\flutter_assets\$icon"
+if ((Get-FileHash $tray).Hash -ne (Get-FileHash "win_app\$icon").Hash) { throw 'Tray icon mismatch' }
+Add-Type -AssemblyName System.Drawing
+foreach ($size in 16,20,24,32,40,48,64,96,128,256) {
+    $image = [System.Drawing.Icon]::new($tray, $size, $size)
+    if ($image.Width -ne $size -or $image.Height -ne $size) { throw "Missing icon size: $size" }
+    $image.Dispose()
+}
+Write-Host 'Verified 10 Windows icon sizes from 16 to 256 px'
+& "$installed\video-folder-picker.exe" --check
+if ($LASTEXITCODE) { throw 'Cannot initialize Windows folder dialog' }
 $env:VPE_TEST_SERVER_DIR = "$assets\local-server"
+& "$installed\node.exe" scripts/check-assets.mjs --installed "$assets\chrome-extension"
+if ($LASTEXITCODE) { throw 'Installed extension mismatch' }
 & "$installed\node.exe" --test tests/server.test.js
 if ($LASTEXITCODE) { throw 'Installed server test failed' }

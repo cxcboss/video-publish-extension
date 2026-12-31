@@ -53,16 +53,16 @@ video-publish-extension/
 
 ### 方式一：桌面 App（推荐）
 
-1. 从 [GitHub Releases](https://github.com/cxcboss/video-publish-extension/releases/latest) 下载对应平台的安装包。
+1. 从 [GitHub Releases](https://github.com/cxcboss/video-publish-extension/releases/tag/app-v2.10.1) 下载对应平台的安装包。
    - Windows x64 运行 `video-publisher-vX.Y.Z-windows-x64-setup.exe`，按向导安装。
-   - macOS 13 及以上打开 `video-publisher-vX.Y.Z-mac-universal.dmg`，把 App 拖到「应用程序」。Intel 和 Apple 芯片使用同一个文件。
+   - 配备 Apple 芯片的 Mac（macOS 13 及以上）打开 `video-publisher-vX.Y.Z-mac-arm64.dmg`，把 App 拖到「应用程序」。
 2. 打开「AI视频发布助手」，点击「启动服务」。安装包已内置 Node.js 和服务依赖。
 3. 点击「打开目录」，在 Chrome 的 `chrome://extensions/` 中开启开发者模式，点「加载已解压的扩展程序」，选择刚才打开的 `chrome-extension` 目录。
 4. 以后可在 App 中检查更新。更新插件后，到 Chrome 的扩展管理页点「重新加载」。
 
 安装包尚未使用开发者证书签名，macOS 版未公证，首次打开时系统可能显示提示。请只从本项目 Release 获取安装包。
 
-**已使用 v2.10.0 的用户**　补发的桌面安装包内置了修订后的插件，保留了原始 Release 的标签和 ZIP。App 不会自动覆盖已有插件。如果希望应用同版本修复，请在没有发布任务时点击「重新安装插件」（Mac 为「重新安装」），再到 Chrome 重新加载。手动加载过其他目录的用户请确认 Chrome 使用的是 App 打开的目录。
+**已使用 v2.10.0 的用户**　App v2.10.1 内置的插件与上次补发的 v2.10.0 桌面版一致，原始 Release 的标签和 ZIP 保持不变。App 不会自动覆盖已有插件。如果希望应用同版本修复，请在没有发布任务时点击「重新安装插件」（Mac 为「重新安装」），再到 Chrome 重新加载。手动加载过其他目录的用户请确认 Chrome 使用的是 App 打开的目录。
 
 ### 方式二：手动安装
 

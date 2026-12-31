@@ -9,7 +9,7 @@ const path = require('node:path');
 
 async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vpe-smoke-'));
-  const extension = path.resolve('chrome-extension');
+  const extension = path.resolve(process.argv[2] || 'chrome-extension');
   const server = spawn(process.execPath, ['local-server/server.js'], {
     env: { ...process.env, PORT: '0', VPE_HISTORY_FILE: path.join(root, 'history.json'),
       VPE_RETRY_FILE: path.join(root, 'retry.json') },
@@ -41,6 +41,7 @@ async function main() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(new URL('/popup/popup.html', worker.url()).href);
     assert.equal(await page.evaluate(async () => (await chrome.runtime.sendMessage({action: 'ping'})).ready), true);
+    assert.equal(await page.evaluate(() => chrome.runtime.getManifest().version), require('../desktop-release.json').pluginVersion);
     await page.waitForSelector('#status-dot.on');
     await page.click('#retry-banner-btn');
     await page.waitForFunction(() => document.querySelector('#retry-banner-count').textContent === '1');

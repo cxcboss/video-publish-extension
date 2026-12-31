@@ -8,12 +8,10 @@ on:
       - 'local-server/**'
       - 'tests/**'
       - '.github/workflows/test.yml'
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: '留空仅运行测试。填写已有 Release 标签（如 v2.10.0）时，测试通过后补发安装包'
+        description: '留空仅运行测试。桌面版草稿（如 app-v2.10.1）只接收已验证的安装包'
         required: false
         type: string
 
@@ -50,13 +48,16 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.66.1
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium --no-shell
-          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/extension-smoke.cjs
+          git archive --format=zip --output="$RUNNER_TEMP/plugin.zip" HEAD:chrome-extension
+          unzip -q "$RUNNER_TEMP/plugin.zip" -d "$RUNNER_TEMP/plugin"
+          node scripts/check-assets.mjs --installed "$RUNNER_TEMP/plugin"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" xvfb-run -a node tests/extension-smoke.cjs "$RUNNER_TEMP/plugin"
 
   installers:
     needs: test
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'app-v')
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
     with:
-      tag: ${{ github.event.release.tag_name || inputs.tag }}
+      tag: ${{ inputs.tag }}

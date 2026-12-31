@@ -1,6 +1,7 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const { execFile } = require('node:child_process');
 
 const app = express();
 const PORT = process.env.PORT === '0' ? 0 : parseInt(process.env.PORT, 10) || 3000;
@@ -148,9 +149,10 @@ function groupByDirectory(history) {
 
 function statusMeta(record) {
   const cls = record.status === 'failed' ? 'failed'
-    : record.status === 'unknown' ? 'unknown'
+    : ['unknown', 'unpublished'].includes(record.status) ? 'unknown'
     : (record.scheduled ? 'scheduled' : 'success');
   const text = record.status === 'failed' ? '失败'
+    : record.status === 'unpublished' ? '未发布'
     : record.status === 'unknown' ? '结果未知'
     : (record.scheduled ? '定时' : '已发');
   return { cls, text };
@@ -169,7 +171,7 @@ const PLATFORM_SVGS = {
 
 function renderRecord(record) {
   const { cls, text } = statusMeta(record);
-  const canRetry = record.status === 'failed' || record.status === 'unknown';
+  const canRetry = ['failed', 'unknown', 'unpublished'].includes(record.status);
   const platform = record.platform === 'douyin' ? 'douyin' : 'weixin';
   return `
     <div class="history-item" data-id="${Number(record.id)}" data-platform="${escapeHtml(record.platform)}" data-date="${new Date(record.publishTime).toDateString()}"
@@ -421,7 +423,7 @@ app.get('/', (req, res) => {
   <div class="container">
     <div class="header">
       <h1>发布历史记录</h1>
-      <p>AI 视频发布助手</p>
+      <p>视频发布助手</p>
     </div>
 
     <div class="stats">
@@ -558,9 +560,10 @@ app.get('/', (req, res) => {
 
     function buildRecordItem(record) {
       const statusCls = record.status === 'failed' ? 'failed'
-        : record.status === 'unknown' ? 'unknown'
+        : ['unknown', 'unpublished'].includes(record.status) ? 'unknown'
         : (record.scheduled ? 'scheduled' : 'success');
       const statusText = record.status === 'failed' ? '失败'
+        : record.status === 'unpublished' ? '未发布'
         : record.status === 'unknown' ? '结果未知'
         : (record.scheduled ? '定时' : '已发');
       const statusSvg = {
@@ -625,7 +628,7 @@ app.get('/', (req, res) => {
       playBtn.onclick = () => playVideo(record.videoPath || '', record.videoName || '');
       actions.appendChild(playBtn);
 
-      if (record.status === 'failed' || record.status === 'unknown') {
+      if (['failed', 'unknown', 'unpublished'].includes(record.status)) {
         const retryBtn = el('button', 'action-btn retry');
         retryBtn.title = '加入重发队列';
         retryBtn.innerHTML = '<svg viewBox="0 0 24 24" stroke-width="2" fill="none"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 102.13-9.36L1 10"/></svg>';
@@ -712,7 +715,7 @@ app.post('/api/publish-record', (req, res) => {
     videoName: req.body.videoName || '未知视频',
     videoPath: req.body.videoPath || '',
     platform: req.body.platform || 'unknown',
-    status: req.body.status || 'success',
+    status: req.body.stopped === true ? 'unpublished' : req.body.status || 'success',
     error: req.body.error || '',
     scheduled: req.body.scheduled || false,
     scheduledTime: req.body.scheduledTime || null,
@@ -902,6 +905,32 @@ app.get('/api/video/info', (req, res) => {
   }
 });
 
+// 仅允许扩展通过 POST 唤起安装包自带的选择器。请求不能指定程序、参数或默认目录。
+let activePicker = null;
+app.post('/api/choose-directory', (req, res) => {
+  if (!/^chrome-extension:\/\/[a-p]{32}$/.test(req.headers.origin || '') || !req.is('application/json')) {
+    return res.status(403).json({ error: '仅限扩展使用' });
+  }
+  if (activePicker) return res.status(409).json({ error: '选择器已打开' });
+  const name = process.platform === 'win32' ? 'video-folder-picker.exe' : 'video-folder-picker';
+  const picker = path.join(path.dirname(process.execPath), name);
+  if (!['darwin', 'win32'].includes(process.platform) || !fs.existsSync(picker)) {
+    return res.status(501).json({ error: '当前服务不支持系统选择器' });
+  }
+  const child = execFile(picker, [], { windowsHide: true, timeout: 120000, encoding: 'utf8' }, (err, dir) => {
+    activePicker = null;
+    if (res.destroyed) return;
+    if (err || (dir && !path.isAbsolute(dir))) {
+      return res.status(503).json({ error: '系统选择器不可用' });
+    }
+    res.json({ path: dir || null }); // 取消时不切换目录
+  });
+  activePicker = child;
+  res.on('close', () => {
+    if (!res.writableEnded && activePicker === child) child.kill();
+  });
+});
+
 app.get('/api/directories', (req, res) => {
   const basePath = req.query.path || process.env.HOME;
 
@@ -915,7 +944,7 @@ app.get('/api/directories', (req, res) => {
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    res.json({ directories, currentPath: basePath });
+    res.json({ directories, currentPath: basePath, parentPath: path.dirname(basePath) });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

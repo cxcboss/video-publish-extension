@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: '已有的 Release 标签（须与当前分支的插件版本一致）'
+        description: '桌面版草稿对应的标签，例如 app-v2.10.1'
         required: true
         type: string
 
