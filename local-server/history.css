@@ -3,11 +3,11 @@
   --bg: #f5f6f8; --paper: #fff; --ink: #171a21; --muted: #69717e; --line: #e8eaef;
   --soft: #f2f4f7; --track: #e6e8ed; --shadow: 0 2px 5px #20334d06, 0 10px 30px #20334d04;
   --green: #00835d; --mint: #e4f8ef; --red: #c63336; --rose: #ffefef; --blue: #146ace; --sky: #e8f3ff;
-  --warm: #a4560d; --sand: #fff2d9; --chart: #20bd93; --edge: #ffffffb3;
+  --warm: #a4560d; --sand: #fff2d9; --chart: #20bd93;
   font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-body, h1, h2, p { margin: 0 }
+body, h2, p { margin: 0 }
 body { background: var(--bg); color: var(--ink) }
 button, input, select { font: inherit; color: inherit; border: 0; background: none; min-width: 0 }
 button, select, summary { cursor: pointer; -webkit-tap-highlight-color: transparent }
@@ -19,23 +19,17 @@ button:disabled { opacity: .55; cursor: default }
 :focus-visible { outline: 3px solid #489aff88; outline-offset: 2px }
 [hidden] { display: none !important }
 .symbols { width: 0; height: 0; position: absolute }
-svg:not(#mascot, .symbols, .logo, .clock-face) { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+svg:not(#mascot, .symbols, .clock-face) { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
 .wrap { width: min(1010px, 92%); margin: 0 auto }
-nav { background: var(--edge); border-bottom: 1px solid var(--line) }
-.nav-inner, .heading, .toolbar, .tagline, .eyebrow, .search, .metric > div, summary, .history-item, .actions, .meta, .status, header, aside { display: flex; align-items: center }
-.nav-inner { min-height: 60px; gap: 11px; font-size: 15px }
-.logo { height: 30px; width: 30px }
-#date { margin-left: auto; color: var(--muted); font-size: 13px }
+.toolbar, .tagline, .eyebrow, .search, .metric > div, summary, .history-item, .actions, .meta, .status, header, aside { display: flex; align-items: center }
 .round, .actions button, #shuffle-btn { width: 32px; height: 32px; color: var(--muted); border-radius: 50% }
 .round:hover, .actions button:hover, #shuffle-btn:hover { color: var(--ink); background: var(--soft) }
-.heading { margin: 34px 0 20px; justify-content: space-between; gap: 10px }
-h1 { font-size: 32px; letter-spacing: -.04em; font-weight: 690 }
 h2 { font-size: 21px; line-height: 1.4; letter-spacing: -.025em }
 .segments { border-radius: 11px; padding: 3px; display: flex; background: var(--track) }
 .segments button { font-size: 13px; padding: 5px 21px; border-radius: 8px; font-weight: 500; white-space: nowrap; color: var(--muted) }
 .segments [aria-pressed=true] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 4px #1219201c }
 .card { border-radius: 21px; box-shadow: var(--shadow); background: var(--paper); border: 1px solid var(--line) }
-#overview { --tone: #baf7e5; --tone2: #d9f2ff; --accent: #008768; overflow: hidden }
+#overview { margin-top: clamp(14px, 3vh, 32px); --tone: #baf7e5; --tone2: #d9f2ff; --accent: #008768; overflow: hidden }
 #overview[data-mood=evening] { --tone: #ffe1ba; --tone2: #ffe4eb; --accent: #b6532d }
 #overview[data-mood=night] { --tone: #dcd6ff; --tone2: #cce9ff; --accent: #6250be }
 #overview[data-mood=morning] { --tone: #d6f8b9; --tone2: #cbf6ed; --accent: #317754 }
@@ -70,10 +64,11 @@ h2 { font-size: 21px; line-height: 1.4; letter-spacing: -.025em }
 .bar { width: 100%; min-height: 4px; background: color-mix(in srgb,var(--chart) 39%,var(--paper)); border-radius: 4px; transition: height .2s }
 .bar:last-child, .bar:hover { background: var(--chart) }
 .bar.empty { background: var(--track) }
-.records { margin: 32px 0 50px }
+.records { margin: 24px 0 40px }
 .toolbar { margin-bottom: 16px; gap: 10px; flex-wrap: wrap }
-.toolbar h2 { margin-right: auto }
-#result-count { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px }
+#result-count { font-size: 13px; color: var(--muted); margin: 0 auto 0 4px }
+#refresh-btn { background: var(--paper); border: 1px solid var(--line); height: 36px; width: 36px }
+#refresh-btn:hover { color: var(--blue) }
 .search, select { height: 36px; border: 1px solid var(--line); background: var(--paper); color: var(--ink); border-radius: 11px; font-size: 13px; padding: 0 11px }
 .search { width: 220px; gap: 6px; color: var(--muted) }
 .search input { color: var(--ink); width: 100%; padding: 0 }
@@ -112,20 +107,19 @@ details:not([open]) summary svg:last-child { transform: rotate(-90deg) }
 .actions { gap: 5px; justify-content: flex-end; min-width: 69px }
 .actions .retry { color: var(--blue) }
 .actions .trash:hover { color: var(--red); background: var(--rose) }
-.empty, .foot { color: var(--muted); text-align: center }
+.empty { color: var(--muted); text-align: center }
 .empty { padding: 46px 16px }
-.foot { font-size: 12px; margin-top: 20px }
 #more-btn { margin: 15px auto; display: flex; padding: 8px 20px; font-size: 14px; color: var(--blue); border-radius: 15px }
 /* 仅关机倒计时占据上半屏，滚动列表和打开预览时仍能直接取消。 */
 #power-panel {
   position: sticky; top: 0; z-index: 9; width: 100%; min-height: 52vh; min-height: 52dvh;
-  padding: 3vh 5vw; justify-content: center; gap: clamp(32px, 7vw, 116px);
-  background: radial-gradient(ellipse 43% 125% at 29% 47%, #fffdf4, transparent),
+  padding: 2vh 4vw; flex-direction: column; justify-content: center; gap: 2.5vh;
+  background: radial-gradient(ellipse 44% 138% at 50% 38%, #fffdf4, transparent),
     linear-gradient(120deg, #ffedcb, #fff2e6 48%, #ffd8ca);
   color: #32190f; box-shadow: 0 1px 0 #a44d221c, 0 8px 30px #b44f1710;
 }
 .power-ring {
-  --dial: min(39vh, 32vw, 448px);
+  --dial: min(34vh, 60vw, 460px);
   position: relative; flex: none; width: var(--dial); height: var(--dial); border-radius: 50%;
   display: grid; place-items: center; background: #ffffff9e; box-shadow: 0 12px 36px #b7521918;
 }
@@ -134,20 +128,16 @@ details:not([open]) summary svg:last-child { transform: rotate(-90deg) }
 #time-left { transition: stroke-dashoffset .35s ease-out }
 #countdown { display: grid; justify-items: center; gap: calc(var(--dial) * .018); line-height: 1 }
 #seconds {
-  font-size: calc(var(--dial) * .41); font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.055em;
+  font-size: calc(var(--dial) * .39); font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.055em;
   padding-right: .055em; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
-#countdown span { font-size: calc(var(--dial) * .085); font-weight: 600; color: #a84017 }
-#power-title { font-size: clamp(32px, min(4.3vw, 6.4vh), 72px); display: flex; gap: .28em; align-items: center }
-#power-title svg { width: 1em; height: 1em; stroke-width: 2.3; color: #db351a }
-#power-message { font-size: clamp(18px, min(2.15vw, 3.2vh), 38px); font-weight: 600; margin-top: 1.2vh }
-#power-hint { font-size: clamp(15px, min(1.55vw, 2.35vh), 28px); margin-top: 4px; color: #805339 }
+#countdown span { font-size: calc(var(--dial) * .095); font-weight: 600; color: #a84017 }
+#power-message { text-align: center; font-size: clamp(20px, 3vw, 38px); font-weight: 600 }
 #cancel-power {
-  border-radius: 999px; margin-top: 3vh; padding: .6em 1.7em; min-height: 60px;
-  width: min(100%, 13em); font-size: clamp(22px, min(2.45vw, 3.6vh), 38px); font-weight: 650;
+  border-radius: 999px; padding: .52em 1.7em; min-height: 56px;
+  width: min(88vw, 13em); font-size: clamp(22px, min(5vw, 3.4vh), 38px); font-weight: 650;
   background: #d5351b; color: white; box-shadow: 0 7px 18px #cd341929; gap: .4em;
 }
-#cancel-power svg { width: 1.1em; height: 1.1em; stroke-width: 2.4 }
 #cancel-power:hover { background: #be2810 }
 #cancel-power:focus-visible { outline: 4px solid #9b281e; outline-offset: 6px }
 #power-panel.urgent { background: linear-gradient(115deg, #ffe5d8, #ffc6b4) }
@@ -170,7 +160,7 @@ form .danger:hover { background: #bd272b }
 #toast { position: fixed; bottom: 28px; z-index: 8; left: 50%; translate: -50% 0; max-width: 90%; min-width: min(300px, 85%); text-align: center; padding: 12px 22px; border-radius: 16px; box-shadow: var(--shadow); background: var(--ink); color: var(--paper); font-size: 14px }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #111214; --paper: #1e2024; --ink: #f6f7fb; --muted: #a8afb9; --line: #30343a; --edge: #1d1f23;
+    --bg: #111214; --paper: #1e2024; --ink: #f6f7fb; --muted: #a8afb9; --line: #30343a;
     --soft: #2b2f34; --track: #35383e; --green: #6fe4b4; --mint: #183f35; --blue: #85bbff; --sky: #21354a;
     --red: #ff8887; --rose: #4c262b; --sand: #423326; --warm: #ffbd7b;
   }
@@ -186,10 +176,6 @@ form .danger:hover { background: #bd272b }
   .search { width: 194px }
 }
 @media (max-width: 680px) {
-  .nav-inner { min-height: 51px; font-size: 14px; gap: 6px }
-  #date { font-size: 11px }
-  h1 { font-size: 23px }
-  .heading { margin: 22px 0 14px; flex-wrap: wrap }
   .segments button { padding: 4px 12px; font-size: 12px }
   .card { border-radius: 16px }
   .hero { padding: 20px 18px 17px; min-height: 142px }
@@ -206,7 +192,6 @@ form .danger:hover { background: #bd272b }
   #chart { height: 30px; gap: 5px }
   .records { margin-top: 22px }
   .toolbar { gap: 8px; margin-bottom: 12px }
-  .toolbar h2 { width: 100%; font-size: 18px }
   .search { flex: 1; min-width: 125px; padding: 0 7px; font-size: 12px }
   select { padding: 0 4px; font-size: 12px }
   .history-item { display: grid; grid-template-columns: auto 1fr auto; gap: 7px 10px; margin: 0 12px; padding: 12px 0 }
@@ -218,7 +203,6 @@ form .danger:hover { background: #bd272b }
   summary { padding: 14px 12px }
   .meta { font-size: 11px; gap: 4px }
   .tagline { text-wrap: pretty }
-  .foot { font-size: 11px }
 }
 @media (max-width: 400px) {
   .segments button { padding: 4px 9px }
@@ -229,28 +213,30 @@ form .danger:hover { background: #bd272b }
   #headline { max-width: 78%; font-size: 18px }
   #finish { font-size: 11px }
 }
-@media (max-width: 700px) and (min-height: 520px) {
-  #power-panel { flex-direction: column; gap: 1.5vh; padding: 2vh 12px; text-align: center }
-  .power-ring { --dial: min(22vh, 52vw) }
-  #power-title { justify-content: center; font-size: clamp(23px, 3.5vh, 34px) }
-  #power-message { margin-top: 4px; font-size: clamp(16px, 2.4vh, 22px) }
-  #power-hint { margin-top: 1px; font-size: 14px }
-  #cancel-power { margin-top: 1.6vh; font-size: 21px; min-height: 54px; padding: 9px 30px }
+@media (max-width: 860px) {
+  .toolbar { display: grid; grid-template-columns: auto 1fr auto auto }
+  #scopes { grid-column: 1 / 3; width: max-content }
+  #result-count { justify-self: end; margin: 0 }
+  #refresh-btn { grid-area: 1 / 4 }
+  .search { grid-column: 1 / 3; width: 100%; min-width: 0 }
+}
+@media (max-width: 430px) {
+  .toolbar { grid-template-columns: 1fr 1fr auto auto }
+  .search { grid-column: 1 / -1 }
+  #status { grid-column: 2 / -1 }
+  .segments button { padding: 5px 12px }
 }
 @media (max-height: 519px) {
-  #power-panel { gap: 4vw; padding: 10px 3vw }
-  .power-ring { --dial: min(42vh, 32vw) }
-  #power-title { font-size: clamp(16px, 5vh, 26px) }
-  #power-message { font-size: clamp(13px, 3.5vh, 18px); margin-top: 0 }
-  #power-hint { font-size: 12px; margin: 0 }
-  #cancel-power { min-height: 40px; font-size: 17px; padding: 6px 12px; margin-top: 8px }
+  #power-panel { flex-direction: row; gap: 5vw; padding: 8px 3vw }
+  .power-ring { --dial: min(42vh, 37vw) }
+  #cancel-power { min-height: 46px; font-size: 18px; padding: 6px 12px; width: min(45vw, 240px) }
 }
 @media (prefers-color-scheme: dark) {
-  #power-panel { background: radial-gradient(ellipse at 29% 50%, #532b1e, #2d1b16 85%); color: #fff5eb }
+  #power-panel { background: radial-gradient(ellipse at 50% 50%, #532b1e, #2d1b16 85%); color: #fff5eb }
   #power-panel.urgent { background: #4e1d13 }
-  #power-title svg, .urgent #seconds { color: #ff825e }
+  .urgent #seconds { color: #ff825e }
   .power-ring { background: #ffffff09 }
-  #power-hint, #countdown span { color: #ffc3a5 }
+  #countdown span { color: #ffc3a5 }
 }
 body:has(#power-panel:not([hidden])) dialog[open] {
   position: fixed; inset: auto 0 1vh; max-height: var(--dialog-height, 45vh); margin: auto; box-shadow: 0 0 0 150vmax #080b122e, 0 12px 48px #0003;

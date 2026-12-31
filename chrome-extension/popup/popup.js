@@ -349,7 +349,7 @@ class PopupController {
         <span class="dot ${status}"></span>
         <span class="queue-platform">${platformLabel(v.platform)}</span>
         <span class="queue-name" title="${this.escapeHtml(v.name)}">${i+1}. ${this.escapeHtml(v.name)}</span>
-        ${v.platform === 'weixin' ? `<span class="queue-original${original ? ' yes' : ''}">${original ? '声明原创' : '不声明原创'}</span>` : ''}
+        ${original ? '<span class="queue-original">原创</span>' : ''}
         ${retries > 0 ? `<span class="queue-retry">重试${retries}次</span>` : ''}
         ${isSkipped ? '<span class="queue-status">已跳过</span>' : ''}
         ${status === 'unpublished' ? '<span class="queue-status">未发布</span>' : ''}

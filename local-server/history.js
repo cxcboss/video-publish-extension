@@ -139,7 +139,6 @@ function renderStats() {
     btn.hidden = btn.dataset.scope === 'batch' && !totals.batch.count;
     btn.setAttribute('aria-pressed', String(btn.dataset.scope === scope));
   }
-  byId('date').textContent = new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' });
   byId('success').textContent = format(info.success);
   byId('files').textContent = info.files + ' 个视频';
   byId('dy-count').textContent = format(info.douyin);
@@ -153,7 +152,6 @@ function renderStats() {
     bar.setAttribute('aria-label', bar.title);
     return bar;
   }));
-  byId('summary-note').textContent = '每个平台单独计次，含已提交的定时发布。仅保存在本机，最多保留 5,000 条。';
   greeting();
 }
 
@@ -220,9 +218,9 @@ function addRecord(record) {
 // 倒计时期间的预览和确认框留在下半屏，不能让模态层挡住取消按钮。
 function openDialog(dialog) {
   if (byId('power-panel').hidden) return dialog.showModal();
-  document.querySelector('nav').inert = document.querySelector('main').inert = true;
+  document.querySelector('main').inert = true;
   dialog.addEventListener('close', () => {
-    document.querySelector('nav').inert = document.querySelector('main').inert = false;
+    document.querySelector('main').inert = false;
   }, { once: true });
   dialog.show();
 }
@@ -297,7 +295,7 @@ async function load(append = false) {
     }
     for (const record of data.history) addRecord(record);
     loaded += data.history.length;
-    byId('result-count').textContent = data.total;
+    byId('result-count').textContent = data.total + ' 条';
     byId('more-btn').hidden = loaded >= data.total;
     byId('more-btn').textContent = '加载更多（' + loaded + ' / ' + data.total + '）';
     if (!loaded) byId('historyList').append(element('div', 'empty card', data.stats.totals[scope].count ? '没有符合筛选条件的视频' : '暂无发布记录'));
@@ -325,7 +323,7 @@ function stopPowerUI() {
   clearInterval(powerTick);
   clearTimeout(powerPoll);
   byId('power-panel').hidden = true;
-  document.title = '发布历史记录 · 视频发布助手';
+  document.title = '发布记录';
   window.removeEventListener('resize', sizePowerPanel);
   sizePowerPanel();
 }
@@ -335,7 +333,7 @@ async function initPower() {
   const panel = byId('power-panel');
   const label = byId('seconds');
   const message = byId('power-message');
-  const reminder = message.textContent;
+  const ring = panel.querySelector('.power-ring');
   window.addEventListener('resize', sizePowerPanel);
   const cancel = byId('cancel-power');
   const sync = async (initial = false) => {
@@ -351,12 +349,14 @@ async function initPower() {
         byId('time-left').setAttribute('stroke-dashoffset', '60');
         message.textContent = current.state === 'failed' ? '关机请求失败' : '已向 Windows 发送关机请求';
         document.title = message.textContent;
-        byId('power-hint').hidden = true;
+        ring.hidden = true;
+        message.hidden = false;
         cancel.hidden = true;
         if (current.state === 'requested') powerPoll = setTimeout(sync, 2000);
         return;
       }
-      message.textContent = reminder;
+      ring.hidden = false;
+      message.hidden = true;
       const deadline = performance.now() + current.remaining;
       const show = () => {
         const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
@@ -364,7 +364,7 @@ async function initPower() {
         label.textContent = seconds;
         byId('time-left').setAttribute('stroke-dashoffset', String(60 - seconds));
         panel.classList.toggle('urgent', seconds <= 10);
-        document.title = seconds + ' 秒后自动关机 · 视频发布助手';
+        document.title = seconds + ' 秒后关机';
       };
       show();
       powerTick = setInterval(show, 250);
@@ -372,7 +372,9 @@ async function initPower() {
     } catch (_) {
       clearInterval(powerTick);
       label.textContent = '–';
-      message.textContent = '无法读取关机状态，请检查应用';
+      ring.hidden = true;
+      message.hidden = false;
+      message.textContent = '暂时无法读取关机状态';
       if (initial && powerTicket) toast('未能确认关机倒计时');
       if (!panel.hidden && !cancel.disabled) powerPoll = setTimeout(sync, 2000);
     }

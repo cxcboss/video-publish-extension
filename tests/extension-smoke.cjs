@@ -196,8 +196,7 @@ async function main() {
     const flow = await page.evaluate(() => window.testFlow);
     assert.deepEqual(flow.videos.map(v => v.platform), ['douyin', 'weixin']);
     assert.equal(flow.settings.declareOriginal, false);
-    assert.equal(await page.locator('.queue-original').count(), 1);
-    assert.equal(await page.innerText('.queue-original'), '不声明原创');
+    assert.equal(await page.locator('.queue-original').count(), 0);
     assert.equal(flow.settings.autoShutdown, false);
     assert.equal(flow.settings.splitActivityEnabled, true);
     assert.equal(flow.settings.customActivityEnabled, false);
@@ -211,8 +210,8 @@ async function main() {
     await page.waitForSelector('#queue-section', { state: 'hidden' });
     await page.click('#declare-original + .toggle-switch');
     await page.click('#publish-btn');
-    await page.waitForSelector('.queue-original.yes');
-    assert.equal(await page.innerText('.queue-original'), '声明原创');
+    await page.waitForSelector('.queue-original');
+    assert.equal(await page.innerText('.queue-original'), '原创');
     assert.equal(await page.locator('.queue-original').count(), 1);
     await page.click('#publish-btn');
     assert.deepEqual(errors, []);

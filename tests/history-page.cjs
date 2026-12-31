@@ -35,6 +35,8 @@ module.exports = async function testHistory(context, base, videoPath) {
   });
   await page.goto(base + '/?batch=' + batchId + '#shutdown=mock');
   await page.waitForSelector('#cancel-power');
+  assert.equal(await page.locator('nav, h1, .logo').count(), 0);
+  assert.match((await page.innerText('#power-panel')).replace(/\s/g, ''), /^\d+秒后关机取消关机$/);
   await page.waitForFunction(() => location.hash === '' && document.querySelector('#countdown').textContent.includes('秒'));
   for (const [width, height] of [[1440, 900], [1024, 660], [390, 844], [320, 568], [820, 390]]) {
     await page.setViewportSize({ width, height });
