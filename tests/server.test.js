@@ -186,3 +186,23 @@ test('历史页保留 Windows 路径和带引号的文件名，不拼到点击�
   assert.ok(html.includes('data-action="retry"'));
   assert.doesNotMatch(html, /onclick="(?:playVideo|addRetry)\(/);
 });
+
+test('重发队列只移除已导入的视频，保留同名异目录和新增条目', async () => {
+  const url = `${baseUrl()}/api/retry-queue`;
+  const add = videoPath => fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ videoPath, videoName: 'A.mp4' })
+  });
+  await add('目录一');
+  await add('目录二');
+  const { items, supportsPartialDelete } = await (await fetch(url)).json();
+  assert.strictEqual(supportsPartialDelete, true);
+  await add('目录三');
+  const response = await fetch(url, {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [items[0]] })
+  });
+  assert.strictEqual((await response.json()).count, 2);
+  const remaining = (await (await fetch(url)).json()).items;
+  assert.deepStrictEqual(remaining.map(item => item.videoPath), ['目录二', '目录三']);
+});

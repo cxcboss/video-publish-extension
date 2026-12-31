@@ -745,7 +745,7 @@ app.delete('/api/publish-record/:id', (req, res) => {
 });
 
 app.get('/api/retry-queue', (req, res) => {
-  res.json({ items: loadRetryQueue() });
+  res.json({ items: loadRetryQueue(), supportsPartialDelete: true });
 });
 
 app.post('/api/retry-queue', (req, res) => {
@@ -762,6 +762,16 @@ app.post('/api/retry-queue', (req, res) => {
 });
 
 app.delete('/api/retry-queue', (req, res) => {
+  // 插件一次只加载一个目录。按读取时的条目删除，不影响其他目录或之后加入的记录。
+  if (req.body?.items !== undefined) {
+    const { items } = req.body;
+    if (!Array.isArray(items)) return res.status(400).json({ error: 'items 必须是数组' });
+    const key = item => JSON.stringify([item.videoPath, item.videoName, item.addedAt]);
+    const imported = new Set(items.filter(Boolean).map(key));
+    const remaining = loadRetryQueue().filter(item => !imported.has(key(item)));
+    saveRetryQueue(remaining);
+    return res.json({ success: true, count: remaining.length });
+  }
   saveRetryQueue([]);
   res.json({ success: true });
 });

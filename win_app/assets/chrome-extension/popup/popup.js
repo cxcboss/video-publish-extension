@@ -698,18 +698,35 @@ class PopupController {
       const items = d.items || [];
       if (!items.length) return;
       const path = items[0].videoPath;
-      const names = new Set(items.map(i => i.videoName));
+      const batch = items.filter(item => item.videoPath === path);
+      const names = new Set(batch.map(item => item.videoName));
       document.getElementById('video-path').value = path;
       this.videoPath = path;
       await this.loadVideos(path);
+      if (this.videoPath !== path) return;
       this.videos.forEach((v, i) => {
         const cb = document.getElementById(`v-${i}`);
         if (cb) cb.checked = names.has(v.name);
       });
       this.syncSelected();
-      await fetch(`${base}/api/retry-queue`, { method: 'DELETE' }).catch(() => {});
+      const selected = new Set(this.selectedVideos.map(video => video.name));
+      const imported = batch.filter(item => selected.has(item.videoName));
+      if (!imported.length) {
+        this.updateStatus('未找到对应视频，已保留重发队列，请检查目录');
+        return;
+      }
+      // 旧版服务只支持全部清空，部分导入时必须保留队列。
+      if (d.supportsPartialDelete || imported.length === items.length) {
+        const options = { method: 'DELETE' };
+        if (d.supportsPartialDelete) {
+          options.headers = { 'Content-Type': 'application/json' };
+          options.body = JSON.stringify({ items: imported });
+        }
+        const result = await fetch(`${base}/api/retry-queue`, options);
+        if (!result.ok) throw new Error('移除已导入条目失败');
+      }
       this.pollRetryQueue();
-      this.updateStatus(`已从历史页导入 ${names.size} 个待重发视频`);
+      this.updateStatus(`已从历史页导入 ${imported.length} 个待重发视频`);
     } catch (e) {
       this.updateStatus('导入重发队列失败');
     }

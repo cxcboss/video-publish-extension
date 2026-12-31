@@ -9,16 +9,20 @@ on:
       - 'tests/**'
       - '.github/workflows/test.yml'
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Syntax check
         run: |
@@ -34,4 +38,10 @@ jobs:
         run: npm ci
 
       - name: Run tests
-        run: node --test tests/pure.test.js tests/server.test.js
+        run: npm test --prefix local-server
+
+      - name: Load unpacked extension in Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium --no-shell
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/extension-smoke.cjs
