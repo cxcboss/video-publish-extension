@@ -26,7 +26,7 @@ let publishState = {
 };
 
 // 阶段安全边界：clicked（含）之后已实际提交发布请求，禁止自动重试
-const STAGE_CLICKED_OR_AFTER = ['clicked', 'verifying', 'done', 'failed'];
+const STAGE_CLICKED_OR_AFTER = ['submitting', 'clicked', 'verifying', 'done'];
 
 let _doneLock = false;
 let _finishCalled = false;
@@ -45,6 +45,7 @@ async function persistState() {
     await chrome.storage.session.set({
       [PERSIST_KEY]: {
         isPublishing: publishState.isPublishing,
+        batchId: publishState.batchId,
         videos: publishState.videos,
         videoPath: publishState.videoPath,
         currentIndex: publishState.currentIndex,
@@ -61,6 +62,7 @@ async function persistState() {
         totalVideos: publishState.totalVideos,
         stage: publishState.stage,
         clickedPublish: publishState.clickedPublish,
+        submittingFrame: publishState.submittingFrame,
         verifyWaited: publishState.verifyWaited,
         settings: publishState.settings,
         publishStartTime: publishState.publishStartTime || null,
@@ -105,7 +107,7 @@ async function saveLastQueue(videoPath, videos) {
     await chrome.storage.local.set({
       [LAST_QUEUE_KEY]: {
         videoPath,
-        videos: videos.map(v => ({ name: v.name })),
+        videos: videos.map(v => ({ name: v.name, platform: v.platform })),
         statuses: {},
         startedAt: Date.now(),
         finished: false
@@ -114,18 +116,24 @@ async function saveLastQueue(videoPath, videos) {
   } catch (_) {}
 }
 
-async function updateLastQueueStatus(videoName, status, review = false) {
-  try {
+// 同一批次的多次读改写按顺序落盘，避免快速跳过、停止、结束互相覆盖。
+let queueWrite = Promise.resolve();
+function updateLastQueueStatus(video, status, review = false) {
+  const videoName = VPEPure.taskKey(video);
+  queueWrite = queueWrite.then(async () => {
     const data = await chrome.storage.local.get(LAST_QUEUE_KEY);
     const q = data[LAST_QUEUE_KEY];
     if (!q) return;
     q.statuses[videoName] = status;
     if (review) q.needsReview = videoName;
+    if (q.needsReview === videoName && !review) delete q.needsReview;
     await chrome.storage.local.set({ [LAST_QUEUE_KEY]: q });
-  } catch (_) {}
+  }).catch(() => {});
+  return queueWrite;
 }
 
 async function markLastQueueFinished() {
+  await queueWrite;
   try {
     const data = await chrome.storage.local.get(LAST_QUEUE_KEY);
     const q = data[LAST_QUEUE_KEY];
@@ -143,6 +151,23 @@ async function serverBaseUrl() {
     const port = parseInt(d.serverPort, 10) || 3000;
     return `http://localhost:${port}`;
   } catch (_) { return 'http://localhost:3000'; }
+}
+
+// 凭据只在服务工作线程中读取，不进入发布记录、会话存储、页面 URL 或内容脚本。
+async function desktopRequest(action, run) {
+  try {
+    if (!chrome.runtime.getPlatformInfo || (await chrome.runtime.getPlatformInfo()).os !== 'win' ||
+        await serverBaseUrl() !== 'http://localhost:3000') return null;
+    const file = await fetch(chrome.runtime.getURL('desktop-session.json'), { cache: 'no-store' });
+    const { token } = await file.json();
+    if (!token) return null;
+    const response = await fetch('http://localhost:3000/api/desktop/session', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, token, batchId: run?.batchId, count: run?.videos.length })
+    });
+    return response.ok ? await response.json() : null;
+  } catch (_) { return null; }
 }
 
 // ========== 调试器 ==========
@@ -194,7 +219,7 @@ async function detachDebugger(tabId) {
 chrome.debugger.onEvent.addListener(async (source, method, params) => {
   if (method === 'Fetch.requestPaused') {
     // #16: 仅视频号平台启用请求改写，防止抖音请求被注入残留的时间戳
-    if (params.request.url.includes('post_create') && publishState.platform === 'weixin' && publishState.expectedTimestamp) {
+    if (source.tabId === publishState.targetTabId && params.request.url.includes('post_create') && publishState.platform === 'weixin' && publishState.expectedTimestamp) {
       let modifiedBodyBase64 = null;
       if (params.request.postData) {
         try {
@@ -270,7 +295,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ignored: true });
     return;
   }
+  if (sender.tab && publishState.submittingFrame != null && sender.frameId !== publishState.submittingFrame &&
+      ['publishStage', 'douyinPublishDone', 'weixinPublishDone', 'setExpectedTimestamp'].includes(message.action)) {
+    sendResponse({ ignored: true });
+    return;
+  }
   switch (message.action) {
+    case 'beginSubmit': {
+      // 同一发布页可能有多个 iframe。最终点击之前先占用本次提交，避免超时与点击同时发生。
+      const run = publishState;
+      const tabId = sender.tab?.id;
+      if (!tabId || !isCurrent(run, tabId) || _doneLock || message.videoIndex !== run.currentIndex ||
+          run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(run.stage)) {
+        sendResponse(false);
+        return;
+      }
+      run.submittingFrame = sender.frameId;
+      run.stage = 'submitting';
+      startPublishTimeout();
+      updateLastQueueStatus(run.videos[run.currentIndex], 'submitted').then(() =>
+        sendResponse(isCurrent(run, tabId) && !_doneLock && run.stage === 'submitting'));
+      return true;
+    }
     case 'waitForStep':
       // 隐藏页面的短定时器可能被合并。仅为本次任务的页面等待，不改变平台的计时器。
       if (!isCurrent(publishState, sender.tab?.id) || !sender.tab ||
@@ -280,12 +326,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       sleep(message.ms).then(() => sendResponse(isCurrent(publishState, sender.tab.id)));
       return true;
+    case 'shutdownAvailable':
+      desktopRequest('check').then(result => sendResponse(!!result?.ready));
+      return true;
     case 'startPublishFlow':
       handleStartPublishFlow(message)
         .then(() => sendResponse({ success: true }))
         .catch(e => sendResponse({ success: false, error: e.message }));
       return true;
-    case 'getPublishState': sendResponse(publishState); break;
+    case 'getPublishState':
+      sendResponse({ ...publishState, isPublishing: publishState.isPublishing || (publishState.finishing && !publishState.stopped) });
+      break;
     case 'stopPublish':
       if (!stopping) stopping = stopPublishCompletely().finally(() => { stopping = null; });
       stopping.then(sendResponse).catch(() => sendResponse({ success: false }));
@@ -324,7 +375,9 @@ async function handleStageUpdate(message) {
   if (!publishState.isPublishing) return;
   if (message.videoIndex !== undefined && message.videoIndex !== publishState.currentIndex) return;
   const stage = message.stage;
-  if (!stage) return;
+  if (!stage || _doneLock) return;
+  if ((publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) &&
+      !STAGE_CLICKED_OR_AFTER.includes(stage)) return;
   publishState.stage = stage;
   console.log('[BG] 阶段:', stage, '视频', publishState.currentIndex);
 
@@ -336,7 +389,7 @@ async function handleStageUpdate(message) {
     return;
   }
 
-  if (stage === 'clicked') {
+  if (stage === 'clicked' || stage === 'verifying') {
     // 已点击发布按钮：进入安全区。绝不自动重试，转为验证等待兜底
     publishState.clickedPublish = true;
     publishState.verifyWaited = false;
@@ -388,25 +441,38 @@ async function stopPublishCompletely() {
       error: '',
       scheduled: false
     });
-    await updateLastQueueStatus(video.name, 'unpublished', submitted);
+    await updateLastQueueStatus(video, 'unpublished', submitted);
   }
   // 正常完成才会批量写入历史。停止时仅保存已产生的记录，不打开历史页。
-  if (!run.finishing) for (const record of run.publishRecords) await savePublishRecord(record);
-  return { success: true, submitted, unpublished: inProgress ? video.name : null,
+  await queueWrite;
+  if (!run.finishing) for (const record of run.publishRecords) await savePublishRecord(record, run.batchId);
+  const excludedKeys = run.publishRecords
+    .filter(r => r.status === 'success' || r.status === 'unknown' || r.submitted)
+    .map(r => VPEPure.taskKey({ name: r.videoName, platform: r.platform || run.platform }));
+  if (inProgress && submitted) excludedKeys.push(VPEPure.taskKey({ ...video, platform: run.platform }));
+  return { success: true, submitted, excludedKeys, unpublished: inProgress ? video.name : null,
     completed: run.publishRecords.filter(r => r.status === 'success').map(r => r.videoName) };
 }
 
 async function handleStartPublishFlow(message) {
+  await restoreReady;
   if (stopping) await stopping;
-  if (publishState.isPublishing) throw new Error('已有发布任务正在运行');
+  if (publishState.isPublishing || publishState.finishing) throw new Error('已有发布任务正在运行');
+  if (!message.videos?.length) throw new Error('没有待发视频');
+  for (const video of message.videos) {
+    const platform = video.platform || message.platform;
+    if (!['douyin', 'weixin'].includes(platform)) throw new Error('请选择平台');
+    VPEPure.customActivityName(message.settings, platform);
+  }
   let t = null;
   if (message.settings.scheduledPublish && message.settings.scheduleTime) {
     t = message.settings.scheduleTime.replace('T', ' ');
   }
   publishState = {
     isPublishing: true, videos: message.videos, settings: message.settings,
+    batchId: crypto.randomUUID(),
     videoPath: message.videoPath, currentIndex: 0, targetTabId: null,
-    platform: message.platform, commandSent: false, scheduledTime: t,
+    platform: message.videos[0].platform || message.platform, commandSent: false, scheduledTime: t,
     _originalScheduledTime: t,  // 保存原始定时时间，不被覆盖
     expectedTimestamp: null, debuggerAttached: false, publishRecords: [],
     retryCounts: {}, timeoutTimer: null, nextVideoTimer: null,
@@ -418,6 +484,15 @@ async function handleStartPublishFlow(message) {
   _doneLock = false;
   _finishCalled = false;
   const run = publishState;
+  // 启动新批次同时撤销同一应用可能仍在倒数的上一批次。
+  const desktop = await desktopRequest('begin', run);
+  if (!isCurrent(run)) return;
+  if (run.settings.autoShutdown && !desktop?.ready) {
+    run.isPublishing = false;
+    throw new Error('关机功能不可用，请重新启动 Windows 应用或关闭关机开关');
+  }
+  await queueWrite;
+  if (!isCurrent(run)) return;
   await Promise.all([clearSkipNames(), clearAbortFlag(), saveLastQueue(message.videoPath, message.videos)]);
   if (!isCurrent(run)) return;
   await persistState();
@@ -459,10 +534,10 @@ async function publishNextVideo() {
 
   // 跳过所有被标记的视频（不修改数组，不调整 currentIndex 以外的状态）
   while (publishState.currentIndex < publishState.videos.length &&
-         skipNames.has(publishState.videos[publishState.currentIndex].name)) {
+         skipNames.has(VPEPure.taskKey(publishState.videos[publishState.currentIndex]))) {
     const skipped = publishState.videos[publishState.currentIndex];
     console.log('[BG] 跳过:', skipped.name, 'index:', publishState.currentIndex);
-    updateLastQueueStatus(skipped.name, 'skipped');
+    updateLastQueueStatus(skipped, 'skipped');
     // 通知 popup 该视频被跳过
     sendProgress(`跳过: ${skipped.name}`, 'skipped', publishState.currentIndex, publishState.videos.length);
     publishState.currentIndex++;
@@ -477,7 +552,12 @@ async function publishNextVideo() {
   publishState.publishStartTime = Date.now();
   await clearAbortFlag();
   if (!isCurrent(run)) return;
-  const video = publishState.videos[publishState.currentIndex];
+  const video = run.videos[run.currentIndex];
+  run.platform = video.platform || run.platform;
+  run.stage = 'idle';
+  run.submittingFrame = null;
+  run.clickedPublish = run.verifyWaited = false;
+  run.expectedTimestamp = null;
   console.log('[BG] 发布:', publishState.currentIndex, video.name);
   sendProgress(`发布中: ${video.name}`, 'publishing', publishState.currentIndex, publishState.videos.length);
 
@@ -497,7 +577,14 @@ async function publishNextVideo() {
   }
 
   run.attempting = true;
-  const tab = await chrome.tabs.create({ url });
+  let tab;
+  try {
+    tab = await chrome.tabs.create({ url });
+  } catch (error) {
+    run.attempting = false;
+    if (isCurrent(run)) await handlePublishCompleted({ status: 'failed', error: error.message });
+    return;
+  }
   if (!isCurrent(run)) {
     await chrome.tabs.remove(tab.id).catch(() => {});
     return;
@@ -507,10 +594,14 @@ async function publishNextVideo() {
   // 只保护插件新建的发布页，不切换用户窗口，也不改变全局节能选项。
   chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
 
-  const needDbg = publishState.platform === 'douyin' || (publishState.platform === 'weixin' &&
-    (publishState.settings.scheduledPublish || publishState.videos.length > 1));
+  const needDbg = needsDebugger(publishState);
   if (needDbg) await attachDebugger(tab.id);
   if (isCurrent(run, tab.id)) startPublishTimeout();
+}
+
+function needsDebugger(run) {
+  const count = run.videos[run.currentIndex]?.platformTotal ?? run.videos.length;
+  return run.platform === 'douyin' || run.settings.scheduledPublish || count > 1;
 }
 
 // ========== 超时重试（重试重构：按阶段分流） ==========
@@ -526,113 +617,39 @@ async function handlePublishTimeout() {
   _doneLock = true;
 
   const idx = publishState.currentIndex;
-  const retries = publishState.retryCounts[idx] || 0;
-  const max = publishState.settings.maxRetries || 1;
-  const stage = publishState.stage;
-
-  // ── 分支 A：已点击发布（clicked/verifying）→ 绝不自动重试，延长验证等待 ──
-  if (publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(stage)) {
-    if (!publishState.verifyWaited) {
-      publishState.verifyWaited = true;
-      _doneLock = false;
-      console.log('[BG] 已点击发布，延长验证等待（不重试，防止重复发布）');
-      sendProgress('等待发布确认（视频可能已提交）...', 'publishing', idx, publishState.videos.length);
+  const stage = run.stage;
+  if (run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(stage)) {
+    _doneLock = false;
+    // 提交后再给一次验证时间。仍无明确结果时记为未知，绝不再次提交。
+    if (!run.verifyWaited) {
+      run.verifyWaited = true;
+      sendProgress('等待发布确认...', 'publishing', idx, run.videos.length);
       startPublishTimeout();
       return;
     }
-    // 验证等待已延长一次仍无结果 → 记录"结果未知"，继续下一个视频
-    console.log('[BG] 发布结果未知（已点击发布但未检测到结果）');
-    const unknownVideo = publishState.videos[idx];
-    if (unknownVideo) {
-      publishState.publishRecords.push({
-        videoName: unknownVideo.name, videoPath: publishState.videoPath || '',
-        platform: publishState.platform, publishTime: new Date().toISOString(),
-        status: 'unknown', error: '已点击发布但未检测到发布结果，请人工确认',
-        scheduled: publishState.settings.scheduledPublish || false, scheduledTime: publishState.scheduledTime
-      });
-      updateLastQueueStatus(unknownVideo.name, 'unknown');
-    }
-    publishState.currentIndex++;
-    publishState.stage = 'idle';
-    publishState.clickedPublish = false;
-    publishState.verifyWaited = false;
-    await persistState();
-    await sleep(2000);
-    if (!isCurrent(run)) return;
-    _doneLock = false;
-    if (publishState.isPublishing) await publishNextVideo();
+    await handlePublishCompleted({ videoIndex: idx, status: 'unknown', clicked: true,
+      error: '已提交，未检测到发布结果' });
     return;
   }
 
-  // ── 分支 B：安全阶段（idle/loading/uploading/filling）→ abort + 重试 ──
-  console.log(`[BG] 阶段停滞超时 (stage=${stage}, retries=${retries}, max=${max})`);
-
-  // ping 与 abort 之间也可能点下发布，两个响应都要检查。
-  const tabId = publishState.targetTabId;
+  const tabId = run.targetTabId;
   for (const action of ['ping', 'abortPublish']) {
     let response;
     try { response = await chrome.tabs.sendMessage(tabId, { action }); } catch (_) {}
-    if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
-    if (response?.clicked || publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) {
-      console.log('[BG] 内容脚本已点击发布（消息竞态），放弃 abort，转入验证等待');
-      publishState.stage = 'clicked';
-      publishState.clickedPublish = true;
+    if (!isCurrent(run, tabId)) return;
+    if (response?.clicked || run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(run.stage)) {
+      run.stage = 'clicked';
+      run.clickedPublish = true;
       _doneLock = false;
       startPublishTimeout();
       return;
     }
   }
-
   await setAbortFlag();
   if (!isCurrent(run, tabId)) return;
-
-  // 等待一小段时间让内容脚本处理 abort
-  await sleep(300);
-  if (!isCurrent(run, tabId)) return;
-
-  // 关闭标签页并清理
-  if (tabId) { try { await chrome.tabs.remove(tabId); } catch (_) {} }
-  detachDebugger(tabId);
-  // 确认标签页真正关闭，防止残留内容脚本继续执行旧流程
-  for (let i = 0; i < 10; i++) {
-    if (!isCurrent(run, tabId)) return;
-    try { await chrome.tabs.get(tabId); } catch (_) { break; }
-    await sleep(200);
-  }
-  if (!isCurrent(run, tabId)) return;
-  publishState.targetTabId = null;
-  publishState.debuggerAttached = false;
-  publishState.commandSent = false;
-  publishState.stage = 'idle';
-
-  if (publishState.settings.autoRetry && retries < max) {
-    publishState.retryCounts[idx] = retries + 1;
-    sendProgress(`超时重试 (${retries + 1}/${max})`, 'publishing', idx, publishState.videos.length);
-    await persistState();
-    await sleep(1000);
-    if (!isCurrent(run)) return;
-    _doneLock = false;
-    if (publishState.isPublishing) await publishNextVideo();
-  } else {
-    sendProgress(`重试${max}次仍超时，跳过`, 'error', idx, publishState.videos.length);
-    // 记录失败
-    const failedVideo = publishState.videos[idx];
-    if (failedVideo) {
-      publishState.publishRecords.push({
-        videoName: failedVideo.name, videoPath: publishState.videoPath || '',
-        platform: publishState.platform, publishTime: new Date().toISOString(),
-        status: 'failed', error: `阶段停滞(${stage})超时，重试${max}次后失败`,
-        scheduled: false, scheduledTime: null
-      });
-      updateLastQueueStatus(failedVideo.name, 'failed');
-    }
-    publishState.currentIndex++;
-    await persistState();
-    await sleep(2000);
-    if (!isCurrent(run)) return;
-    _doneLock = false;
-    if (publishState.isPublishing) await publishNextVideo();
-  }
+  _doneLock = false;
+  await handlePublishCompleted({ videoIndex: idx, status: 'failed', timedOut: true,
+    error: `阶段停滞(${stage})超时，已重试 ${run.retryCounts[idx] || 0} 次` });
 }
 
 // ========== 完成 ==========
@@ -641,7 +658,6 @@ async function finishAllPublish() {
   if (_finishCalled) return;
   _finishCalled = true;
   console.log('[BG] 全部完成');
-  sendProgress('全部完成', 'done', 1, 1, true);
   publishState.isPublishing = false;
   clearSkipNames();
   clearAbortFlag();
@@ -657,25 +673,45 @@ async function finishAllPublish() {
     if (!run.stopped) chrome.tabs.remove(tabId).catch(() => {});
     run.targetTabId = null;
   }
-  for (const r of run.publishRecords) await savePublishRecord(r);
+  let saved = true;
+  for (const record of run.publishRecords) {
+    if (!await savePublishRecord(record, run.batchId)) saved = false;
+  }
   const base = await serverBaseUrl();
+  const allSuccess = run.videos.length > 0 && run.publishRecords.length === run.videos.length &&
+    run.publishRecords.every(record => record.status === 'success');
+  let ticket;
+  if (run.settings.autoShutdown === true && !run.stopped && saved && allSuccess) {
+    ticket = (await desktopRequest('prepare', run))?.ticket;
+  }
   run.finishing = false;
-  if (!run.stopped && publishState === run) chrome.tabs.create({ url: `${base}/` });
+  if (run.stopped || publishState !== run) return;
+  let summary = allSuccess ? '全部完成' : '已结束，部分任务未成功';
+  if (run.settings.autoShutdown && !ticket) summary += '，未启动关机';
+  if (!saved) summary += '，部分记录未保存';
+  const query = run.batchId ? '?batch=' + encodeURIComponent(run.batchId) : '';
+  const hash = ticket ? '#shutdown=' + encodeURIComponent(ticket) : '';
+  try { await chrome.tabs.create({ url: base + '/' + query + hash }); }
+  catch (_) { summary += '，未打开统计页'; }
+  if (publishState === run && !run.stopped) sendProgress(summary, 'done', 1, 1, true);
 }
 
 // ========== 标签页监听 ==========
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
-  const needDbg = publishState.platform === 'douyin' || (publishState.platform === 'weixin' &&
-    (publishState.settings.scheduledPublish || publishState.videos.length > 1));
+  const needDbg = needsDebugger(publishState);
   if (needDbg && !publishState.debuggerAttached && (changeInfo.status === 'loading' || changeInfo.status === 'complete')) {
     await attachDebugger(tabId);
   }
   if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
   if (changeInfo.status === 'complete') {
     if (publishState.platform === 'weixin') {
-      if (tab.url && tab.url.includes('/platform/post/list')) { await handleVideoPublishDone(); return; }
+      if (tab.url?.includes('/platform/post/list') &&
+          (publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage))) {
+        await handleVideoPublishDone();
+        return;
+      }
       if (tab.url && tab.url.includes('/platform/post/create') && !publishState.commandSent) await sendPublishCommand(tabId);
     } else {
       await sendPublishCommand(tabId);
@@ -696,26 +732,32 @@ async function handlePublishCompleted(message) {
   const idx = publishState.currentIndex;
   const run = publishState;
   const status = message.status || (message.success === false ? 'failed' : 'success');
-  const videoName = message.videoName || publishState.videos[idx]?.name || '未知视频';
+  const videoName = run.videos[idx]?.name || message.videoName || '未知视频';
 
-  // ★ 失败自动重试：未点击发布（安全阶段，clicked=false）的明确失败 → 自动重试
-  // （已点击发布后的失败/未知 → 不重试，防止重复发布，直接记录）
-  if (status === 'failed' && !message.clicked && !publishState.clickedPublish &&
-      !STAGE_CLICKED_OR_AFTER.includes(publishState.stage)) {
-    const retries = publishState.retryCounts[idx] || 0;
-    const max = publishState.settings.maxRetries || 1;
-    if (publishState.settings.autoRetry && retries < max) {
-      publishState.retryCounts[idx] = retries + 1;
-      console.log(`[BG] 发布失败，自动重试 (${retries + 1}/${max}): ${message.error || '未知原因'}`);
-      sendProgress(`发布失败，自动重试 (${retries + 1}/${max})`, 'publishing', idx + 1, publishState.videos.length);
-      // 失败时内容脚本已退出，残留标签页由 publishNextVideo 清理并重开
-      await persistState();
-      await sleep(1500);
-      if (!isCurrent(run)) return;
-      _doneLock = false;
-      if (publishState.isPublishing) await publishNextVideo();
-      return;
+  // 两种重试独立开关，同一平台同一条视频共用次数，避免交替失败时无限重试。
+  const submitted = !!message.clicked || run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(run.stage);
+  const retryEnabled = message.timedOut ? run.settings.autoRetry : (run.settings.retryFailure ?? run.settings.autoRetry);
+  const retries = run.retryCounts[idx] || 0;
+  const max = Math.min(10, Math.max(1, parseInt(run.settings.maxRetries, 10) || 1));
+  if (status === 'failed' && !submitted && retryEnabled && retries < max) {
+    run.retryCounts[idx] = retries + 1;
+    const old = run.targetTabId;
+    run.targetTabId = null;
+    run.commandSent = run.debuggerAttached = false;
+    run.stage = 'idle';
+    run.expectedTimestamp = null;
+    if (old) {
+      detachDebugger(old);
+      chrome.tabs.remove(old).catch(() => {});
     }
+    const reason = message.timedOut ? '超时' : '发布失败';
+    sendProgress(`${reason}，自动重试 (${retries + 1}/${max})`, 'publishing', idx, run.videos.length);
+    // 休眠恢复时，空标签页与已保存的重试计数会继续同一次重试。
+    await persistState();
+    if (!isCurrent(run)) return;
+    await sleep(1500);
+    if (isCurrent(run)) await publishNextVideo();
+    return;
   }
 
   const detail = status === 'success' ? 'done' : 'error';
@@ -724,10 +766,11 @@ async function handlePublishCompleted(message) {
   publishState.publishRecords.push({
     videoName, videoPath: message.videoPath || publishState.videoPath || '',
     platform: publishState.platform, publishTime: new Date().toISOString(),
-    status, error: status === 'success' ? '' : (message.error || '发布失败'),
+    status, submitted, error: status === 'success' ? '' : (message.error || '发布失败'),
     scheduled: message.scheduled || false, scheduledTime: publishState.scheduledTime
   });
-  updateLastQueueStatus(videoName, status);
+  updateLastQueueStatus(run.videos[idx], submitted && status === 'failed' ? 'submitted' : status);
+  run.submittingFrame = null;
   publishState.stage = 'idle';
   publishState.clickedPublish = false;
   publishState.verifyWaited = false;
@@ -754,7 +797,7 @@ async function handleVideoPublishDone() {
     // 统一判定器支持 videoIndex 校验，防止残留标签页延迟跳转误判当前视频完成
     videoIndex: publishState.currentIndex,
     status: 'success',
-    scheduled: publishState.settings.scheduledPublish || false
+    scheduled: !!(publishState.settings.scheduledPublish || video?.platformIndex > 0)
   });
 }
 
@@ -762,7 +805,8 @@ async function handleVideoPublishDone() {
 
 async function sendPublishCommand(tabId) {
   const run = publishState;
-  if (run.commandSent || !isCurrent(run, tabId)) return;
+  if (run.commandSent || !isCurrent(run, tabId) || _doneLock || run.clickedPublish ||
+      STAGE_CLICKED_OR_AFTER.includes(run.stage)) return;
   let best = null, max = 0;
   for (let i = 0; i < 15; i++) {
     if (!isCurrent(run, tabId)) return;
@@ -772,7 +816,7 @@ async function sendPublishCommand(tabId) {
     } catch (_) {}
     await sleep(1000);
   }
-  if (!isCurrent(run, tabId) || run.commandSent) return;
+  if (!isCurrent(run, tabId) || run.commandSent || _doneLock) return;
   if (!best || max < 10) {
     console.log('[BG] 内容脚本未就绪，等待超时重试...');
     publishState.commandSent = false;
@@ -787,7 +831,7 @@ async function sendPublishCommand(tabId) {
       videoPath: publishState.videoPath, videoIndex: publishState.currentIndex, totalVideos: publishState.totalVideos
     });
     // 内容脚本明确报错（如找不到上传入口）→ 立即处理失败（含自动重试），不用等超时
-    if (r && r.success === false && isCurrent(run, tabId) && publishState.currentIndex === videoIndexForCommand) {
+    if (r && r.success === false && isCurrent(run, tabId) && run.submittingFrame == null && publishState.currentIndex === videoIndexForCommand) {
       console.error('[BG] 内容脚本发布失败:', r.error);
       await handlePublishCompleted({
         videoName: video.name, videoPath: publishState.videoPath || '',
@@ -798,7 +842,7 @@ async function sendPublishCommand(tabId) {
   } catch (e) {
     if (!isCurrent(run, tabId)) return;
     console.error('[BG] 发送发布命令失败:', e.message, '等待超时重试...');
-    publishState.commandSent = false;
+    // 页面跳转也会关闭消息通道。等待超时判定，避免再次发送同一条命令。
   }
 }
 
@@ -835,13 +879,16 @@ function calculateScheduledTime(videoIndex, firstVideoScheduled = false) {
   return VPEPure.calculateScheduledTime(videoIndex, firstVideoScheduled, baseStr || null);
 }
 
-async function savePublishRecord(record) {
+async function savePublishRecord(record, batchId) {
   try {
     const base = await serverBaseUrl();
     // 旧服务会把陌生状态当成成功。用它能识别的状态传输，新服务单独保存为未发布。
     const payload = record.status === 'unpublished' ? { ...record, status: 'unknown', stopped: true } : record;
-    await fetch(`${base}/api/publish-record`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-  } catch (_) {}
+    const response = await fetch(`${base}/api/publish-record`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, batchId })
+    });
+    return response?.ok;
+  } catch (_) { return false; }
 }
 
 // ========== SW 唤醒恢复 ==========

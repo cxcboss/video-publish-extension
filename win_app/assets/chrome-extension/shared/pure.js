@@ -20,14 +20,16 @@
     '.wmv': 'video/x-ms-wmv'
   };
 
-  /**
-   * 从文件名解析抖音星图任务：匹配 "小游戏-xxx" 格式，去尾"推广"
-   * 返回 { activityName, searchTerm } 或 null
-   */
+  // 两个平台共用同一标记。编号放在标记前，保留活动名内的数字、点号和连字符。
+  function filenameActivity(fileName) {
+    const stem = String(fileName || '').replace(/\.(mp4|mov|webm|mkv|avi|flv|wmv)$/i, '');
+    const match = stem.match(/小游戏-(.*)$/);
+    return match?.[1].replace(/[\s_-]+$/, '').trim() || null;
+  }
+
   function parseTaskFromName(fileName) {
-    const match = String(fileName || '').match(/^小游戏-(.+)/);
-    if (!match) return null;
-    const activityName = match[1].replace(/\.[^.]+$/, '');
+    const activityName = filenameActivity(fileName);
+    if (!activityName) return null;
     const searchTerm = activityName.replace(/推广$/, '').trim();
     if (!searchTerm) return null;
     return { activityName, searchTerm };
@@ -38,22 +40,31 @@
    * 返回 { activityName, isOriginal }
    */
   function parseWeixinVideoName(videoName) {
-    const result = { activityName: null, isOriginal: false };
     const name = String(videoName || '');
-    const activityMatch = name.match(/小游戏-(.+?)(?:\.[^.]+$|$)/);
-    if (activityMatch) {
-      result.activityName = activityMatch[1].trim().replace(/[_-]+$/, '');
-    }
-    if (name.includes('原创')) result.isOriginal = true;
-    return result;
+    return { activityName: filenameActivity(name), isOriginal: name.includes('原创') };
   }
 
   // 手动填写的是完整搜索词，不套用文件名中的前缀、扩展名或“推广”后缀规则。
-  function customActivityName(settings) {
-    if (settings?.customActivityEnabled !== true) return null;
-    const name = settings.customActivity;
+  function customActivityName(settings, platform) {
+    const split = settings?.splitActivityEnabled === true;
+    if (!split && settings?.customActivityEnabled !== true) return null;
+    const name = split ? settings[platform + 'Activity'] : settings.customActivity;
     if (typeof name !== 'string' || !name.trim()) throw new Error('请填写活动名称或关闭开关');
     return name.trim();
+  }
+
+  // 旧队列没有平台字段，仍按文件名读取进度。
+  function taskKey(video) {
+    return video.platform ? JSON.stringify([video.platform, video.name]) : video.name;
+  }
+
+  function publishTasks(videos, platforms, excluded = new Set()) {
+    return ['douyin', 'weixin'].filter(p => platforms.includes(p)).flatMap(platform => {
+      const batch = videos.filter(v => !excluded.has(taskKey({ platform, name: v.name })));
+      return batch.map((video, platformIndex) => ({
+        ...video, platform, platformIndex, platformTotal: batch.length
+      }));
+    });
   }
 
   // 保留换行、空格和 #。仅在抖音星图任务分支使用单独的默认话题。
@@ -110,6 +121,8 @@
     parseTaskFromName,
     parseWeixinVideoName,
     customActivityName,
+    taskKey,
+    publishTasks,
     topicText,
     calculateScheduledTime,
     waitSecondsForFileSize,

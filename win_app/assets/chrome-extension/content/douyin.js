@@ -47,7 +47,6 @@ class DouyinPublisher {
           .then(() => {
             this.stopAbortCheck();
             if (this.aborted) return;
-            this.notifyProgress('发布完成', message.videoIndex + 1, message.totalVideos, 'done');
             sendResponse({ success: true });
           })
           .catch(error => {
@@ -129,7 +128,7 @@ class DouyinPublisher {
     await this.delay(1500);
     if (this.aborted) return;
 
-    const taskName = VPEPure.customActivityName(settings) ?? this.parseTaskFromName(video.name)?.searchTerm;
+    const taskName = VPEPure.customActivityName(settings, 'douyin') ?? this.parseTaskFromName(video.name)?.searchTerm;
 
     // 步骤2: 查找上传入口并上传视频
     this.notifyProgress('查找上传入口...', idx, totalVideos);
@@ -165,7 +164,7 @@ class DouyinPublisher {
         this._originalScheduleTime = settings.scheduleTime.replace('T', ' ');
       }
       // #2: 传 0-based videoIndex，首个视频用用户精确时间，后续每 40~88 分钟累加
-      const scheduledTime = await this.getScheduledTime(videoIndex, !!settings.scheduledPublish);
+      const scheduledTime = await this.getScheduledTime(video.platformIndex ?? videoIndex, !!settings.scheduledPublish);
       await this.setScheduledPublish(scheduledTime);
       if (this.aborted) return;
     }
@@ -193,10 +192,11 @@ class DouyinPublisher {
     await this.delay(500);
     if (this.aborted) return;
     this.notifyProgress('点击发布...', idx, totalVideos);
-    const publishResult = await this.clickPublish();
-    if (!publishResult) step('发布按钮点击失败');
+    const publishResult = await this.clickPublish(videoIndex);
+    if (this.aborted) return;
+    if (!publishResult) throw new Error('未找到可用的发布按钮');
 
-    // 已点击发布（无论按钮是否找到，进入安全边界）：background 不再允许自动重试
+    // 只有实际点击后才进入结果验证。
     this.clickedPublish = true;
     this.reportStage('clicked', videoIndex);
 
@@ -369,7 +369,7 @@ class DouyinPublisher {
   /**
    * 查找并点击发布按钮（优先级：发布 > 立即发布 > 其他含"发布"按钮）
    */
-  async clickPublish() {
+  async clickPublish(videoIndex) {
     const allButtons = document.querySelectorAll('button');
     const publishButtons = [];
     const p1Texts = this.overrides.publishButtonTextsP1 || ['发布', '发表'];
@@ -383,8 +383,14 @@ class DouyinPublisher {
       }
     }
     publishButtons.sort((a, b) => a.priority - b.priority);
-    if (publishButtons.length > 0) { publishButtons[0].btn.click(); return true; }
-    return false;
+    const button = publishButtons[0]?.btn;
+    if (!button || this.aborted) return false;
+    if (!await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex }) || this.aborted) {
+      this.aborted = true;
+      return false;
+    }
+    button.click();
+    return true;
   }
 
   /**

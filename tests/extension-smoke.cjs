@@ -89,18 +89,24 @@ async function main() {
     await page.click('#retry-banner-btn');
     await page.waitForFunction(() => document.querySelector('#retry-banner-count').textContent === '1');
     assert.equal(await page.locator('#video-list input:checked').count(), 1);
-    assert.match(await page.locator('#publish-queue').innerText(), /同名\.mp4/);
+    assert.equal(await page.isVisible('#queue-section'), false);
+    assert.match(await page.locator('#video-list').innerText(), /同名\.mp4/);
+    assert.equal(await page.isChecked('#declare-original'), true);
+    assert.equal(await page.isVisible('#shutdown-wrap'), false);
     const remaining = (await (await fetch(queue)).json()).items;
     assert.deepEqual(remaining.map(item => item.videoPath), [path.join(root, '目录二')]);
     // 模拟系统返回选择、取消和迟到响应。禁止把测试发布消息发往真实后台。
     await page.evaluate(() => {
       const send = chrome.runtime.sendMessage.bind(chrome.runtime);
       chrome.runtime.sendMessage = msg => {
+        if (msg.action === 'getPublishState') return Promise.resolve({ isPublishing: window.mockRunning });
         if (msg.action === 'startPublishFlow') {
+          window.mockRunning = true;
           window.testFlow = msg;
           return Promise.resolve({ success: true });
         }
         if (msg.action === 'stopPublish') {
+          window.mockRunning = false;
           return Promise.resolve({ success: true, completed: ['其他.mp4'], unpublished: '同名.mp4' });
         }
         return send(msg);
@@ -152,7 +158,8 @@ async function main() {
     await page.click('#publish-btn');
     await page.waitForFunction(() => document.querySelector('#status-text').textContent === '已停止');
     assert.equal(await page.locator('#video-list input:checked').count(), 1);
-    assert.match(await page.innerText('#publish-queue'), /未发布/);
+    assert.equal(await page.isVisible('#queue-section'), false);
+    assert.equal(await page.isVisible('#video-list'), true);
     await toggle.click();
     await activityToggle.click();
     await page.evaluate(() => { delete window.testFlow; });
@@ -160,6 +167,44 @@ async function main() {
     await page.waitForFunction(() => !!window.testFlow);
     assert.equal(await page.evaluate(() => window.testFlow.settings.customTopics), '');
     assert.equal(await page.evaluate(() => window.testFlow.settings.customActivity), '');
+    await page.click('#publish-btn');
+    await page.waitForFunction(() => document.querySelector('#status-text').textContent === '已停止');
+    await page.click('#weixin-btn');
+    assert.equal(await page.locator('.platform-btn.active').count(), 2);
+    await page.click('#douyin-btn');
+    assert.equal(await page.locator('.platform-btn.active').count(), 1);
+    await page.click('#douyin-btn');
+    await activityToggle.click();
+    const split = page.locator('#split-activity-enabled + .toggle-switch');
+    await split.click();
+    assert.equal(await page.isDisabled('#custom-activity-enabled'), true);
+    assert.equal(await page.isVisible('#custom-activity'), false);
+    await page.fill('#douyin-activity', '星图推广');
+    await page.fill('#weixin-activity', '视频号活动');
+    await split.click();
+    assert.equal(await page.isDisabled('#custom-activity-enabled'), false);
+    assert.equal((await page.inputValue('#custom-activity')).trim(), '夏日推广');
+    await split.click();
+    await page.click('#declare-original + .toggle-switch');
+    await page.click('#auto-retry + .toggle-switch');
+    await page.fill('#weixin-activity', ' ');
+    await page.click('#publish-btn');
+    assert.match(await page.textContent('#status-text'), /请填写视频号活动名称/);
+    await page.fill('#weixin-activity', '新活动');
+    await page.click('#publish-btn');
+    await page.waitForSelector('#queue-section');
+    const flow = await page.evaluate(() => window.testFlow);
+    assert.deepEqual(flow.videos.map(v => v.platform), ['douyin', 'weixin']);
+    assert.equal(flow.settings.declareOriginal, false);
+    assert.equal(flow.settings.autoShutdown, false);
+    assert.equal(flow.settings.splitActivityEnabled, true);
+    assert.equal(flow.settings.customActivityEnabled, false);
+    assert.equal(flow.settings.douyinActivity, '星图推广');
+    assert.equal(flow.settings.weixinActivity, '新活动');
+    assert.equal(flow.settings.autoRetry, false);
+    assert.equal(flow.settings.retryFailure, true);
+    assert.equal(await page.locator('.queue-item').count(), 2);
+    assert.equal(await page.isVisible('#video-list'), false);
     await page.click('#publish-btn');
     assert.deepEqual(errors, []);
     await require('./topic-fields.cjs')(context, extension);

@@ -52,12 +52,20 @@ module.exports = async function testTopicFields(context, extension) {
         ['01-小游戏-原活动.mp4', { ...manual, customActivityEnabled: false }],
         ['002普通.mp4', manual],
         ['小游戏-不同的活动.mp4', { ...manual, customTopicsEnabled: true, customTopics: custom }],
-        ['003原创.mp4', manual]
+        ['003原创.mp4', manual],
+        ['004原创.mp4', { ...manual, splitActivityEnabled: true, douyinActivity: '抖音专属', weixinActivity: '视频号专属', declareOriginal: false }]
       ]) {
         field.textContent = '';
         await p.publishSingleVideo({ name }, settings, '/test', 0, 1);
       }
       if (platform === 'weixin') {
+        field.textContent = '';
+        scheduled = false;
+        // 全局第 3/4、4/4 条分别是视频号的第 1、2 条。
+        for (const platformIndex of [0, 1]) {
+          field.textContent = '';
+          await p.publishSingleVideo({ name: '原创.mp4', platformIndex, platformTotal: 2 }, { declareOriginal: false }, '/test', platformIndex + 2, 4);
+        }
         field.textContent = '';
         await p.doUpload(input, { videos: [{ name: '123.mp4' }], videoIndex: 0, totalVideos: 1,
           settings: { ...manual, customTopicsEnabled: true, customTopics: custom } });
@@ -72,14 +80,17 @@ module.exports = async function testTopicFields(context, extension) {
     assert.equal(results.focused, false);
     assert.equal(results.stopped, true);
     const taskText = platform === 'douyin' ? '#抖音小游戏' : defaultText;
-    const texts = [defaultText, taskText, custom, defaultText, taskText, custom, taskText];
-    const searches = ['测试', '测试'];
+    const texts = [defaultText, taskText, custom, taskText, taskText, custom, taskText, taskText];
+    const searches = ['测试', '测试', '原活动', ...Array(3).fill('夏日活动推广'),
+      platform === 'douyin' ? '抖音专属' : '视频号专属'];
     if (platform === 'weixin') {
-      texts.push(custom);
-      searches.push('原活动');
+      texts.push(defaultText, defaultText, custom);
+      searches.push('夏日活动推广');
+      assert.equal(results.calls[8][1], false);
+      assert.equal(results.calls[9][1], true);
+      assert.equal(results.calls[9][2], true);
       assert.equal(results.originalCount, 1);
     }
-    searches.push(...Array(platform === 'douyin' ? 3 : 4).fill('夏日活动推广'));
     assert.deepEqual(results.searches, searches);
     assert.deepEqual(results.calls.map(r => r[0]), texts);
     assert.equal(results.calls[2][1], true);

@@ -1,6 +1,14 @@
+const platformLabel = p => p === 'douyin' ? '抖音' : '视频号';
+const readNumber = id => {
+  const field = document.getElementById(id);
+  return Math.max(+field.min, Math.min(+field.max, parseInt(field.value, 10) || +field.defaultValue));
+};
+
 class PopupController {
   constructor() {
-    this.selectedPlatform = null;
+    this.selectedPlatforms = [];
+    this.taskQueue = [];
+    this.excluded = new Set();
     this.selectedVideos = [];
     this.videoPath = '';
     this.isPublishing = false;
@@ -24,8 +32,7 @@ class PopupController {
 
   init() {
     this.bindEvents();
-    this.loadSettings();
-    this.checkServerStatus();
+    this.loadSettings().then(() => this.checkServerStatus());
     this.pollPublishState();
     this.listenProgress();
     this.loadLastQueueRestore();
@@ -72,9 +79,18 @@ class PopupController {
         chrome.storage.local.set({ [key]: e.target.value }).catch(console.error);
       });
     }
-    document.getElementById('auto-retry').addEventListener('change', (e) => {
-      document.getElementById('retry-options').classList.toggle('hidden', !e.target.checked);
-    });
+    for (const [id, key] of [['split-activity-enabled', 'splitActivityEnabled'], ['declare-original', 'declareOriginal'],
+      ['auto-retry', 'autoRetry'], ['retry-failure', 'retryFailure']]) {
+      document.getElementById(id).addEventListener('change', e => {
+        this.updateOptions();
+        chrome.storage.local.set({ [key]: e.target.checked }).catch(console.error);
+      });
+    }
+    for (const p of ['douyin', 'weixin']) {
+      document.getElementById(p + '-activity').addEventListener('input', e => {
+        chrome.storage.local.set({ [p + 'Activity']: e.target.value }).catch(console.error);
+      });
+    }
     document.getElementById('server-port').addEventListener('change', () => { this.saveSettings(); this.checkServerStatus(); });
     const restoreBtn = document.getElementById('restore-btn');
     if (restoreBtn) restoreBtn.addEventListener('click', () => this.restoreLastQueue());
@@ -99,12 +115,26 @@ class PopupController {
     const dot = document.getElementById('status-dot');
     const text = document.getElementById('status-text');
     const hint = document.getElementById('server-hint');
+    const power = document.getElementById('auto-shutdown');
+    power.disabled = true;
+    power.checked = false;
     try {
       const base = await this.serverBaseUrl();
       const r = await fetch(`${base}/health`);
+      this.checkShutdownSupport(base, r).catch(() => {});
       if (r.ok) { dot.className = 'status-dot on'; text.textContent = '服务已连接'; hint.classList.add('hidden'); return; }
     } catch (_) {}
     dot.className = 'status-dot off'; text.textContent = '服务未启动'; hint.classList.remove('hidden');
+  }
+
+  async checkShutdownSupport(base, response) {
+    if ((await chrome.runtime.getPlatformInfo()).os !== 'win') return;
+    document.getElementById('shutdown-wrap').classList.remove('hidden');
+    if (base !== 'http://localhost:3000' || !(await response.json()).windowsShutdown) return;
+    const available = await chrome.runtime.sendMessage({ action: 'shutdownAvailable' });
+    if (!available || base !== await this.serverBaseUrl()) return;
+    document.getElementById('auto-shutdown').disabled = false;
+    document.getElementById('shutdown-hint').textContent = '仅本次生效。全部成功后在统计页倒计时 60 秒，可取消。';
   }
 
   // ========== 设置管理 ==========
@@ -114,25 +144,27 @@ class PopupController {
       const r = await chrome.storage.local.get([
         'videoPath', 'scheduledPublish', 'scheduleTime',
         'customTopicsEnabled', 'customTopics', 'customActivityEnabled', 'customActivity',
-        'autoRetry', 'maxRetries', 'timeoutSeconds', 'serverPort'
+        'splitActivityEnabled', 'douyinActivity', 'weixinActivity', 'declareOriginal',
+        'autoRetry', 'retryFailure', 'maxRetries', 'timeoutSeconds', 'serverPort'
       ]);
       if (r.videoPath) { document.getElementById('video-path').value = r.videoPath; this.videoPath = r.videoPath; this.loadVideos(r.videoPath); }
       document.getElementById('custom-topics-enabled').checked = r.customTopicsEnabled === true;
       document.getElementById('custom-topics-wrap').classList.toggle('hidden', r.customTopicsEnabled !== true);
       if (typeof r.customTopics === 'string') document.getElementById('custom-topics').value = r.customTopics;
       document.getElementById('custom-activity-enabled').checked = r.customActivityEnabled === true;
-      document.getElementById('custom-activity-wrap').classList.toggle('hidden', r.customActivityEnabled !== true);
+      document.getElementById('split-activity-enabled').checked = r.splitActivityEnabled === true;
+      document.getElementById('declare-original').checked = r.declareOriginal !== false;
+      for (const p of ['douyin', 'weixin']) document.getElementById(p + '-activity').value = r[p + 'Activity'] || '';
       if (typeof r.customActivity === 'string') document.getElementById('custom-activity').value = r.customActivity;
       if (r.scheduledPublish) { document.getElementById('scheduled-publish').checked = true; document.getElementById('schedule-time-wrap').classList.remove('hidden'); }
       if (r.scheduleTime) document.getElementById('schedule-time').value = r.scheduleTime;
       else this.setDefaultScheduleTime();
-      if (r.autoRetry !== undefined) document.getElementById('auto-retry').checked = r.autoRetry;
-      else document.getElementById('auto-retry').checked = true; // 默认开启
+      document.getElementById('auto-retry').checked = r.autoRetry !== false;
+      document.getElementById('retry-failure').checked = (r.retryFailure ?? r.autoRetry) !== false;
       if (r.maxRetries) document.getElementById('max-retries').value = r.maxRetries;
       if (r.timeoutSeconds) document.getElementById('timeout-seconds').value = r.timeoutSeconds;
       if (r.serverPort) document.getElementById('server-port').value = r.serverPort;
-      // 根据 auto-retry 状态显示/隐藏选项
-      document.getElementById('retry-options').classList.toggle('hidden', !document.getElementById('auto-retry').checked);
+      this.updateOptions();
     } catch (e) { console.error(e); }
   }
 
@@ -149,28 +181,47 @@ class PopupController {
         scheduledPublish: document.getElementById('scheduled-publish').checked,
         scheduleTime: document.getElementById('schedule-time').value,
         autoRetry: document.getElementById('auto-retry').checked,
-        maxRetries: parseInt(document.getElementById('max-retries').value) || 1,
-        timeoutSeconds: parseInt(document.getElementById('timeout-seconds').value) || 120,
+        retryFailure: document.getElementById('retry-failure').checked,
+        maxRetries: readNumber('max-retries'),
+        timeoutSeconds: readNumber('timeout-seconds'),
         serverPort: parseInt(document.getElementById('server-port').value) || 3000
       });
     } catch (e) { console.error(e); }
   }
 
-  updateScheduleHint() {
-    const hint = document.getElementById('schedule-hint');
-    const on = document.getElementById('scheduled-publish').checked;
-    hint.textContent = on
-      ? (this.selectedPlatform === 'douyin' ? '抖音：调用平台原生定时发布' : '视频号：首个定时，后续延后40-88分钟')
-      : '抖音：调用平台原生定时发布';
+  updateOptions() {
+    const split = document.getElementById('split-activity-enabled').checked;
+    const common = document.getElementById('custom-activity-enabled');
+    common.disabled = split;
+    document.getElementById('custom-activity-wrap').classList.toggle('hidden', split || !common.checked);
+    document.getElementById('split-activity-wrap').classList.toggle('hidden', !split);
+    const timeout = document.getElementById('auto-retry').checked;
+    document.getElementById('timeout-wrap').classList.toggle('hidden', !timeout);
+    document.getElementById('retry-options').classList.toggle('hidden', !timeout && !document.getElementById('retry-failure').checked);
+    this.updateScheduleHint();
   }
 
-  // ========== 平台选择 ==========
+  updateScheduleHint() {
+    const on = document.getElementById('scheduled-publish').checked;
+    document.getElementById('schedule-hint').textContent = this.selectedPlatforms.includes('weixin')
+      ? (on ? '各平台首条使用设定时间，后续间隔 40 至 88 分钟。' : '视频号首条立即发布，后续间隔 40 至 88 分钟。')
+      : '抖音使用平台原生定时发布。';
+  }
 
   selectPlatform(p) {
-    this.selectedPlatform = p;
-    document.querySelectorAll('.platform-btn').forEach(b => b.classList.remove('active'));
-    document.getElementById(`${p}-btn`).classList.add('active');
-    this.updateStatus(`已选择${p === 'douyin' ? '抖音' : '视频号'}`);
+    this.setPlatforms(this.selectedPlatforms.includes(p)
+      ? this.selectedPlatforms.filter(other => other !== p) : [...this.selectedPlatforms, p]);
+    this.updateStatus(this.selectedPlatforms.length ? '已选' + this.selectedPlatforms.map(platformLabel).join('、') : '请选择平台');
+  }
+
+  setPlatforms(platforms) {
+    this.selectedPlatforms = ['douyin', 'weixin'].filter(p => platforms.includes(p));
+    for (const p of ['douyin', 'weixin']) {
+      const btn = document.getElementById(p + '-btn');
+      const active = this.selectedPlatforms.includes(p);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
     this.updateScheduleHint();
   }
 
@@ -190,8 +241,9 @@ class PopupController {
       if (request !== this.videoRequest || this.videoPath !== path) return;
       if (d.videos?.length > 0) {
         const sorted = this.sortVideosByNumber(d.videos);
+        this.excluded.clear();
         this.videos = sorted;
-        this.selectedVideos = [...sorted];
+        this.selectedVideos = [...sorted]; // 初次加载默认全选
         this.renderVideoList(sorted);
         this.renderQueue();
         this.updateStatus(`已加载 ${sorted.length} 个视频`);
@@ -228,14 +280,19 @@ class PopupController {
     return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  videoNote(video) {
+    const excluded = ['douyin', 'weixin'].filter(platform => this.excluded.has(VPEPure.taskKey({ platform, name: video.name })));
+    return excluded.length ? excluded.map(platformLabel).join('、') + '不重发' : '';
+  }
+
   renderVideoList(videos) {
     const c = document.getElementById('video-list');
     c.innerHTML = videos.map((v, i) => `
       <div class="video-item" data-index="${i}" draggable="true">
-        <input type="checkbox" id="v-${i}" checked>
+        <input type="checkbox" id="v-${i}" ${this.selectedVideos.includes(v) ? 'checked' : ''}>
         <span class="idx">${i+1}</span>
         <span class="name" title="${this.escapeHtml(v.name)}">${this.escapeHtml(v.name)}</span>
-        <span class="size">${this.fmtSize(v.size)}</span>
+        <span class="size">${this.videoNote(v) || this.fmtSize(v.size)}</span>
       </div>
     `).join('');
     c.querySelectorAll('.video-item').forEach(item => {
@@ -255,7 +312,7 @@ class PopupController {
           const from = parseInt(this.draggedItem.dataset.index), to = parseInt(item.dataset.index);
           const [m] = vids.splice(from, 1); vids.splice(to, 0, m);
           this.videos = vids;
-          this.selectedVideos = [...vids];
+          this.selectedVideos = vids.filter(v => this.selectedVideos.includes(v));
           this.renderVideoList(vids);
           this.renderQueue();
         }
@@ -274,18 +331,20 @@ class PopupController {
   renderQueue() {
     const c = document.getElementById('publish-queue');
     const n = document.getElementById('queue-count');
-    n.textContent = this.selectedVideos.length;
-    if (!this.selectedVideos.length) {
+    if (!this.isPublishing) { c.replaceChildren(); return; }
+    n.textContent = this.taskQueue.length;
+    if (!this.taskQueue.length) {
       c.innerHTML = '<div style="color:var(--text-3);font-size:10px;text-align:center;padding:6px">无视频</div>';
       return;
     }
-    c.innerHTML = this.selectedVideos.map((v, i) => {
+    c.innerHTML = this.taskQueue.map((v, i) => {
       const status = this.videoStatuses[i] || 'pending';
       const isSkipped = status === 'skipped';
       const retries = this.videoRetries[i] || 0;
       const showConfirm = this.isPublishing && this.skipConfirmIndex === i;
       return `<div class="queue-item${isSkipped ? ' skipped' : ''}" data-index="${i}">
         <span class="dot ${status}"></span>
+        <span class="queue-platform">${platformLabel(v.platform)}</span>
         <span class="queue-name">${i+1}. ${this.escapeHtml(v.name)}</span>
         ${retries > 0 ? `<span class="queue-retry">重试${retries}次</span>` : ''}
         ${isSkipped ? '<span class="queue-status">已跳过</span>' : ''}
@@ -323,12 +382,12 @@ class PopupController {
   }
 
   async confirmSkip(index) {
-    const videoName = this.selectedVideos[index]?.name;
-    // ★ 写入 storage：只记录视频名，不修改数组
+    const videoName = this.taskQueue[index]?.name;
+    const key = VPEPure.taskKey(this.taskQueue[index]);
     try {
       const data = await chrome.storage.local.get('_vpe_skip_names');
       const arr = data['_vpe_skip_names'] || [];
-      if (!arr.includes(videoName)) arr.push(videoName);
+      if (!arr.includes(key)) arr.push(key);
       await chrome.storage.local.set({ '_vpe_skip_names': arr });
     } catch (_) {}
     // 标记状态为 skipped（不从 selectedVideos 移除，保持索引对齐）
@@ -365,6 +424,7 @@ class PopupController {
     } else {
       btn.textContent = '发布'; btn.classList.remove('running');
       container.classList.remove('publishing-mode');
+      this.renderQueue();
       anim.classList.add('hidden');
       this.stopPublishTimer();
     }
@@ -429,7 +489,7 @@ class PopupController {
     if (!this.isPublishing || this.stopping) return;
     const { step, detail, current, total, videoIndex, status, done,
             platformName, totalVideos, publishStartTime, retryCount, timeoutSeconds } = msg;
-    if (videoIndex !== undefined && status) this.updateQueueStatus(videoIndex, status);
+    if (!done && videoIndex !== undefined && status) this.updateQueueStatus(videoIndex, status);
     if (videoIndex !== undefined && retryCount !== undefined) {
       this.videoRetries[videoIndex] = retryCount;
       this.renderQueue();
@@ -459,10 +519,12 @@ class PopupController {
 
     if (done) {
       this.finishTimer = setTimeout(() => {
+        this.finishTimer = null;
         this.setPublishButtonState(false);
         this.hideProgress();
         this.hideAnimation();
-        this.updateStatus('全部完成');
+        this.updateStatus(step || '全部完成');
+        this.loadLastQueueRestore();
         this.videoStatuses = [];
         this.skipConfirmIndex = -1;
       }, 1500);
@@ -474,7 +536,8 @@ class PopupController {
   async startPublish() {
     this.picker?.abort();
     clearTimeout(this.finishTimer);
-    if (!this.selectedPlatform) { this.updateStatus('请选择平台'); return; }
+    this.finishTimer = null;
+    if (!this.selectedPlatforms.length) { this.updateStatus('请选择平台'); return; }
     if (!this.selectedVideos.length) { this.updateStatus('请选择视频'); return; }
 
     const customTopicsEnabled = document.getElementById('custom-topics-enabled').checked;
@@ -485,7 +548,8 @@ class PopupController {
       topicsInput.focus();
       return;
     }
-    const customActivityEnabled = document.getElementById('custom-activity-enabled').checked;
+    const splitActivityEnabled = document.getElementById('split-activity-enabled').checked;
+    const customActivityEnabled = !splitActivityEnabled && document.getElementById('custom-activity-enabled').checked;
     const activityInput = document.getElementById('custom-activity');
     const customActivity = customActivityEnabled ? activityInput.value.trim() : '';
     if (customActivityEnabled && !customActivity) {
@@ -494,40 +558,51 @@ class PopupController {
       return;
     }
 
-    await this.saveSettings();
-    this.setPublishButtonState(true);
-    this.videoStatuses = this.selectedVideos.map(() => 'pending');
-    this.videoRetries = this.selectedVideos.map(() => 0);
-    this.skipConfirmIndex = -1;
-    this.renderQueue();
-
-    const platformName = this.selectedPlatform === 'douyin' ? '抖音' : '视频号';
-    this.publishStartTime = Date.now();
-    this.timerPlatform = platformName;
-    this.timerVideoIndex = 0;
-    this.timerTotal = this.selectedVideos.length;
-    this.timerRetry = 0;
-    this.timerTimeout = parseInt(document.getElementById('timeout-seconds').value) || 120;
-    this.startPublishTimer(platformName, 0, this.selectedVideos.length, 0, this.timerTimeout);
-
+    const tasks = VPEPure.publishTasks(this.selectedVideos, this.selectedPlatforms, this.excluded);
+    if (!tasks.length) { this.updateStatus('没有待发任务，重新发布请刷新列表'); return; }
+    const activities = {};
+    if (splitActivityEnabled) {
+      for (const p of new Set(tasks.map(v => v.platform))) {
+        const input = document.getElementById(p + '-activity');
+        if (!input.value.trim()) {
+          this.updateStatus('请填写' + platformLabel(p) + '活动名称');
+          input.focus();
+          return;
+        }
+        activities[p + 'Activity'] = input.value.trim();
+      }
+    }
+    const power = document.getElementById('auto-shutdown');
     const settings = {
+      declareOriginal: document.getElementById('declare-original').checked,
+      splitActivityEnabled, ...activities,
+      autoShutdown: !power.disabled && power.checked,
       customTopicsEnabled, customTopics,
       customActivityEnabled, customActivity,
       scheduledPublish: document.getElementById('scheduled-publish').checked,
       scheduleTime: document.getElementById('schedule-time').value,
       autoRetry: document.getElementById('auto-retry').checked,
-      maxRetries: parseInt(document.getElementById('max-retries').value) || 1,
-      timeoutSeconds: parseInt(document.getElementById('timeout-seconds').value) || 120
+      retryFailure: document.getElementById('retry-failure').checked,
+      maxRetries: readNumber('max-retries'),
+      timeoutSeconds: readNumber('timeout-seconds')
     };
 
+    this.taskQueue = tasks;
+    this.videoStatuses = tasks.map(() => 'pending');
+    this.videoRetries = [];
+    this.skipConfirmIndex = -1;
+    this.setPublishButtonState(true);
+    this.renderQueue();
+    this.publishStartTime = Date.now();
+    this.startPublishTimer(platformLabel(tasks[0].platform), 0, tasks.length, 0, settings.timeoutSeconds);
+    power.checked = false;
+    this.saveSettings();
     try {
       const r = await chrome.runtime.sendMessage({
-        action: 'startPublishFlow',
-        videos: this.selectedVideos,
-        settings, videoPath: this.videoPath,
-        platform: this.selectedPlatform
+        action: 'startPublishFlow', videos: tasks, settings,
+        videoPath: this.videoPath, platform: tasks[0].platform
       });
-      if (!r?.success) throw new Error('启动失败');
+      if (!r?.success) throw new Error(r?.error || '启动失败');
     } catch (e) {
       this.updateStatus(`失败: ${e.message}`);
       this.setPublishButtonState(false);
@@ -540,6 +615,7 @@ class PopupController {
     const button = document.getElementById('publish-btn');
     this.stopping = true;
     clearTimeout(this.finishTimer);
+    this.finishTimer = null;
     this.hideAnimation();
     this.hideProgress();
     button.disabled = true;
@@ -552,17 +628,20 @@ class PopupController {
       this.hideAnimation();
       this.updateStatus('已停止');
       this.skipConfirmIndex = -1;
-      // 下一次手动开始时，不再选中已成功和可能已提交的视频。
-      const exclude = new Set(result.completed);
-      if (result.submitted) exclude.add(result.unpublished);
-      this.videos.forEach((video, i) => {
-        const cb = document.getElementById(`v-${i}`);
-        if (cb && exclude.has(video.name)) cb.checked = false;
-      });
-      this.syncSelected();
-      this.videoStatuses = this.selectedVideos.map(v => v.name === result.unpublished ? 'unpublished' : 'pending');
+      // 同名视频在两个平台有独立的完成状态。已提交但结果未确认的条目也不自动重发。
+      if (result.excludedKeys) {
+        for (const key of result.excludedKeys) this.excluded.add(key);
+      } else {
+        for (const v of this.taskQueue) {
+          if (result.completed?.includes(v.name) || (result.submitted && v.name === result.unpublished))
+            this.excluded.add(VPEPure.taskKey(v));
+        }
+      }
+      this.selectedVideos = this.selectedVideos.filter(v =>
+        this.selectedPlatforms.some(platform => !this.excluded.has(VPEPure.taskKey({ platform, name: v.name }))));
+      this.renderVideoList(this.videos);
+      this.videoStatuses = [];
       this.videoRetries = [];
-      this.renderQueue();
       await this.loadLastQueueRestore();
     } catch (_) {
       button.textContent = '停止';
@@ -573,15 +652,34 @@ class PopupController {
     }
   }
 
-  async pollPublishState() {
-    setInterval(async () => {
+  pollPublishState() {
+    const poll = async () => {
       try {
+        const before = this.isPublishing;
         const s = await chrome.runtime.sendMessage({ action: 'getPublishState' });
-        if (this.stopping) return;
-        if (s?.isPublishing && !this.isPublishing) this.setPublishButtonState(true);
-        else if (!s?.isPublishing && this.isPublishing) { this.setPublishButtonState(false); this.hideProgress(); this.hideAnimation(); }
+        if (this.stopping || before !== this.isPublishing || this.finishTimer) return;
+        if (s?.isPublishing && !this.isPublishing) {
+          this.taskQueue = s.videos.map(v => ({ ...v, platform: v.platform || s.platform }));
+          this.setPlatforms(this.taskQueue.map(v => v.platform));
+          const records = new Map(s.publishRecords.map(r => [VPEPure.taskKey({ name: r.videoName, platform: r.platform }), r.status]));
+          this.videoStatuses = this.taskQueue.map((v, i) => i < s.currentIndex
+            ? (records.get(VPEPure.taskKey(v)) === 'success' ? 'done' : 'error')
+            : i === s.currentIndex ? 'publishing' : 'pending');
+          this.videoRetries = { ...s.retryCounts };
+          this.setPublishButtonState(true);
+          this.renderQueue();
+          this.publishStartTime = s.publishStartTime || Date.now();
+          this.startPublishTimer(platformLabel(s.platform), s.currentIndex, this.taskQueue.length, s.retryCounts[s.currentIndex], s.settings.timeoutSeconds);
+        } else if (!s?.isPublishing && this.isPublishing) {
+          this.setPublishButtonState(false);
+          this.hideProgress();
+          this.hideAnimation();
+          this.loadLastQueueRestore();
+        }
       } catch (_) {}
-    }, 2000);
+    };
+    poll();
+    setInterval(poll, 2000);
   }
 
   updateStatus(t) { document.getElementById('status-text').textContent = t; }
@@ -681,7 +779,10 @@ class PopupController {
   pendingVideos() {
     const q = this.lastQueue;
     if (!Array.isArray(q?.videos)) return [];
-    return q.videos.filter(v => v.name !== q.needsReview && !['success', 'unknown'].includes(q.statuses[v.name]));
+    return q.videos.filter(v => {
+      const key = VPEPure.taskKey(v);
+      return key !== q.needsReview && !['success', 'unknown', 'submitted'].includes(q.statuses?.[key]);
+    });
   }
 
   renderRestoreButton() {
@@ -699,23 +800,27 @@ class PopupController {
   async restoreLastQueue() {
     if (!this.lastQueue) return;
     const q = this.lastQueue;
-    const pendingNames = new Set(this.pendingVideos().map(v => v.name));
+    const pending = this.pendingVideos();
+    const pendingNames = new Set(pending.map(v => v.name));
     if (!pendingNames.size) return;
     if (q.videoPath) {
       document.getElementById('video-path').value = q.videoPath;
       this.videoPath = q.videoPath;
       await this.loadVideos(q.videoPath);
     }
-    // 选中未完成的视频
-    this.videos.forEach((v, i) => {
-      const cb = document.getElementById(`v-${i}`);
-      if (cb) cb.checked = pendingNames.has(v.name);
-    });
-    this.syncSelected();
+    if (q.videoPath !== this.videoPath || !this.videos.length) return;
+    const keys = new Set(pending.map(VPEPure.taskKey));
+    if (pending[0].platform) {
+      this.setPlatforms(pending.map(v => v.platform));
+      for (const v of q.videos) if (!keys.has(VPEPure.taskKey(v))) this.excluded.add(VPEPure.taskKey(v));
+    }
+    const order = new Map([...new Set(q.videos.map(v => v.name))].map((name, i) => [name, i]));
+    this.videos.sort((a, b) => (order.get(a.name) ?? Infinity) - (order.get(b.name) ?? Infinity));
+    this.selectedVideos = this.videos.filter(v => pendingNames.has(v.name));
+    this.renderVideoList(this.videos);
     this.lastQueue = null;
-    try { await chrome.storage.local.remove('_vpe_last_queue'); } catch (_) {}
     this.renderRestoreButton();
-    this.updateStatus(`已恢复队列：${pendingNames.size} 个未完成视频`);
+    this.updateStatus(`已恢复 ${this.selectedVideos.length} 个未完成视频`);
   }
 
   // ========== 历史页重发队列接入 ==========
@@ -768,6 +873,15 @@ class PopupController {
         if (cb) cb.checked = names.has(v.name);
       });
       this.syncSelected();
+      // 新版历史记录按平台重发。旧服务缺少平台信息时仍交给用户选择。
+      if (batch.every(item => ['douyin', 'weixin'].includes(item.platform))) {
+        this.setPlatforms(batch.map(item => item.platform));
+        const requested = new Set(batch.map(item => VPEPure.taskKey({ name: item.videoName, platform: item.platform })));
+        for (const task of VPEPure.publishTasks(this.selectedVideos, ['douyin', 'weixin'])) {
+          if (!requested.has(VPEPure.taskKey(task))) this.excluded.add(VPEPure.taskKey(task));
+        }
+        this.renderVideoList(this.videos);
+      }
       const selected = new Set(this.selectedVideos.map(video => video.name));
       const imported = batch.filter(item => selected.has(item.videoName));
       if (!imported.length) {

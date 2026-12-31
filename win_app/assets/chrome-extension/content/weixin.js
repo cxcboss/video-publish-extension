@@ -323,7 +323,7 @@ class WeixinPublisher {
     if (this.aborted) return;
 
     // ── 选择活动 ──
-    const activityName = VPEPure.customActivityName(settings) ?? (videoInfo.isOriginal ? null : videoInfo.activityName);
+    const activityName = VPEPure.customActivityName(settings, 'weixin') ?? (videoInfo.isOriginal ? null : videoInfo.activityName);
     if (activityName) {
       step(`选择活动: ${activityName}`);
       progress('选择活动...');
@@ -335,7 +335,7 @@ class WeixinPublisher {
     }
 
     // ── 声明原创 ──
-    if (videoInfo.isOriginal) {
+    if (videoInfo.isOriginal && settings.declareOriginal !== false) {
       step('声明原创...');
       progress('声明原创...');
       const origOk = await this.declareOriginal();
@@ -344,11 +344,13 @@ class WeixinPublisher {
     }
 
     // ── 定时发布 ──
-    const needSchedule = settings.scheduledPublish || (totalVideos > 1 && videoIndex >= 1);
+    const position = video.platformIndex ?? videoIndex;
+    const count = video.platformTotal ?? totalVideos;
+    const needSchedule = settings.scheduledPublish || (count > 1 && position >= 1);
     if (needSchedule) {
       step('设置定时发布...');
       progress('设置定时发布...');
-      await this.setScheduledPublish(videoIndex, totalVideos, settings.scheduledPublish === true);
+      await this.setScheduledPublish(position, count, settings.scheduledPublish === true);
       await this.delay(1500);
       await this.closeAllPickers();
       await this.delay(500);
@@ -360,7 +362,7 @@ class WeixinPublisher {
     step('点击发布...');
     progress('点击发布...');
     if (this.aborted) return;
-    await this.clickPublish(video.name, videoIndex, totalVideos, settings.scheduledPublish === true);
+    await this.clickPublish(video.name, videoIndex, totalVideos, !!needSchedule);
     step('发布完成');
   }
 
@@ -1542,6 +1544,11 @@ class WeixinPublisher {
       await this.delay(500);
       
       if (this.aborted) return;
+      if (!btn.isConnected || btn.disabled) throw new Error('发布按钮暂不可用');
+      if (!await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex }) || this.aborted) {
+        this.aborted = true;
+        return;
+      }
       btn.click();
       console.log('[视频号发布助手] 已点击发布按钮');
       
@@ -1549,8 +1556,7 @@ class WeixinPublisher {
       this.clickedPublish = true;
       this.reportStage('clicked', videoIndex);
       
-      // #17: 点击成功后才通知完成
-      this.notifyProgress('发布完成: ' + videoName, videoIndex + 1, totalVideos, 'done');
+      this.notifyProgress('验证发布结果...', videoIndex + 1, totalVideos, 'publishing');
       
       // 主动验证发布结果（不依赖 tabs.onUpdated URL 跳转，wujie iframe 内跳转检测不到）
       const result = await this.verifyPublishAfterClick(videoIndex);

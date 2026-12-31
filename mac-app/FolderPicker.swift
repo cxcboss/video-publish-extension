@@ -1,5 +1,16 @@
 import AppKit
 
+// 使用系统废纸篓，系统不支持时直接返回错误。
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--trash" {
+    let url = URL(fileURLWithPath: CommandLine.arguments[2])
+    do {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .volumeIsLocalKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true, values.volumeIsLocal == true else { exit(1) }
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        exit(0)
+    } catch { exit(1) }
+}
+
 // 单独的短生命周期进程，通过标准输出只返回用户选中的本机目录。
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

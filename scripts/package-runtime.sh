@@ -6,7 +6,7 @@ service=$2
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$bin" "$service"
-cp local-server/{server.js,package.json,package-lock.json} "$service/"
+cp local-server/{server.js,desktop.js,history.html,history.css,history.js,insights.js,package.json,package-lock.json} "$service/"
 (cd "$service" && npm ci --omit=dev --ignore-scripts --no-fund --no-audit)
 
 # 只清理打包副本中的文档、类型声明和测试。保留许可证、运行代码及数据表。

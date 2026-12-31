@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:convert';
+import 'dart:math' show Random;
 import 'package:flutter/material.dart';
 import 'extension_install.dart';
 import 'package:http/http.dart' as http;
@@ -187,7 +188,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     // 保留直接 flutter build 时通过系统 Node 和 npm 启动的方式。
     if (!_hasRuntime) {
-      for (final name in ['server.js', 'package.json']) {
+      for (final name in ['server.js', 'package.json', 'desktop.js', 'history.html', 'history.css', 'history.js', 'insights.js']) {
         final dest = File(p.join(serverDir, name));
         if (!await dest.exists()) await File(p.join(_assets, 'local-server', name)).copy(dest.path);
       }
@@ -253,6 +254,19 @@ class _HomePageState extends State<HomePage> with WindowListener {
     return '';
   }
 
+  // 只在当前 Windows 应用与其释放的插件之间共享，更新或重启后重新写入。
+  String? _desktopSession;
+  Future<void> _writeSession() async {
+    if (!Platform.isWindows || !_hasRuntime) return;
+    final random = Random.secure();
+    _desktopSession ??= base64Url.encode(List.generate(32, (_) => random.nextInt(256)));
+    try {
+      await File(p.join(extDest, 'desktop-session.json')).writeAsString(jsonEncode({'token': _desktopSession}));
+    } on FileSystemException {
+      // 插件目录不可写时仍可正常发布。
+    }
+  }
+
   Future<void> _startServer() async {
     if (serverRunning || serverStarting || _server != null || _appDir.isEmpty) return;
     final nodePath = _findNode();
@@ -262,9 +276,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     if (mounted) setState(() { serverStarting = true; serverError = ''; });
     try {
+      _desktopSession = null;
+      await _writeSession();
       final process = await Process.start(nodePath, ['server.js'], workingDirectory: serverDir,
           environment: _hasRuntime ? {
             'PORT': '3000',
+            if (_desktopSession != null) 'VPE_WINDOWS_SESSION': _desktopSession!,
             'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
             'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
           } : null);
@@ -325,6 +342,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
     setState(() { _installing = true; });
     try {
       await installExtension(Directory(p.join(_assets, 'chrome-extension')), Directory(extDest));
+      await _writeSession();
       _refreshEnv();
       _showToast('✓ 插件已安装，请在 Chrome 重新加载');
     } catch (e) { _showToast('✗ 安装失败: $e'); }
@@ -393,6 +411,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
       final source = _findManifestDir(extracted);
       if (source == null) throw Exception('ZIP 中未找到插件文件');
       await installExtension(Directory(source), Directory(extDest), version: info['latest']);
+      await _writeSession();
       _refreshEnv();
       setState(() { updateInfo = null; });
       _showToast('✓ 更新完成 (v$extVersion)，请在 Chrome 重新加载');

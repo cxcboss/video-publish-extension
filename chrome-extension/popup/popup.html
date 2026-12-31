@@ -48,14 +48,15 @@
     <div class="section compact section-controls">
       <div class="platform-row">
         <div class="platform-group">
-          <button id="douyin-btn" class="platform-btn"><span>♪</span> 抖音</button>
+          <button id="douyin-btn" class="platform-btn" aria-pressed="false"><span>♪</span> 抖音</button>
           <button class="open-link-btn" id="open-douyin" title="打开抖音创作者中心">↗</button>
         </div>
         <div class="platform-group">
-          <button id="weixin-btn" class="platform-btn"><span>◈</span> 视频号</button>
+          <button id="weixin-btn" class="platform-btn" aria-pressed="false"><span>◈</span> 视频号</button>
           <button class="open-link-btn" id="open-weixin" title="打开视频号创作平台">↗</button>
         </div>
       </div>
+      <div class="hint" id="platform-hint">可多选，双选时先发抖音，再发视频号。</div>
     </div>
 
     <!-- 定时发布 -->
@@ -81,21 +82,35 @@
           <span class="toggle-switch"></span>
           <span>超时自动重试</span>
         </label>
+        <label class="toggle-label">
+          <input type="checkbox" id="retry-failure" checked>
+          <span class="toggle-switch"></span>
+          <span>失败自动重试</span>
+        </label>
       </div>
       <div id="retry-options" class="hidden" style="margin-top:6px">
         <div class="row-between">
-          <span class="hint" style="flex:1">单个视频超时时自动重试</span>
-          <div class="inline-input">
-            <label class="small-label">超时</label>
+          <span class="hint" style="flex:1">每条任务共用上限</span>
+          <div class="inline-input" id="timeout-wrap">
+            <label class="small-label" for="timeout-seconds">超时</label>
             <input type="number" id="timeout-seconds" min="30" max="600" value="120" class="small-input" style="width:52px">
             <label class="small-label">秒</label>
           </div>
           <div class="inline-input" style="margin-left:8px">
-            <label class="small-label">次数</label>
+            <label class="small-label" for="max-retries">次数</label>
             <input type="number" id="max-retries" min="1" max="10" value="1" class="small-input">
           </div>
         </div>
       </div>
+    </div>
+
+    <div class="section compact section-controls">
+      <label class="toggle-label">
+        <input type="checkbox" id="declare-original" checked>
+        <span class="toggle-switch"></span>
+        <span>视频号声明原创</span>
+      </label>
+      <div class="hint">仅文件名含“原创”时勾选。关闭只跳过声明步骤。</div>
     </div>
 
     <!-- 自定义话题 -->
@@ -114,16 +129,37 @@
 
     <!-- 自定义活动 -->
     <div class="section compact section-controls">
-      <label class="toggle-label">
-        <input type="checkbox" id="custom-activity-enabled" aria-controls="custom-activity-wrap">
-        <span class="toggle-switch"></span>
-        <span>自定义活动</span>
-      </label>
+      <div class="row-between">
+        <label class="toggle-label">
+          <input type="checkbox" id="custom-activity-enabled" aria-controls="custom-activity-wrap">
+          <span class="toggle-switch"></span>
+          <span>自定义活动</span>
+        </label>
+        <label class="toggle-label">
+          <input type="checkbox" id="split-activity-enabled" aria-controls="split-activity-wrap">
+          <span class="toggle-switch"></span>
+          <span>分平台设置活动</span>
+        </label>
+      </div>
+      <div id="split-activity-wrap" class="hidden">
+        <label>抖音<input id="douyin-activity" type="text" placeholder="输入星图任务名" autocomplete="off"></label>
+        <label>视频号<input id="weixin-activity" type="text" placeholder="输入活动名称" autocomplete="off"></label>
+        <div class="hint">只需填写选中平台的名称。</div>
+      </div>
       <div id="custom-activity-wrap" class="hidden">
         <input id="custom-activity" type="text" aria-label="活动名称" aria-describedby="activity-hint"
           placeholder="输入活动名称或星图任务名" autocomplete="off">
         <div class="hint" id="activity-hint">整批视频都用这个名称搜索，文件名可以保留编号。</div>
       </div>
+    </div>
+
+    <div id="shutdown-wrap" class="section compact section-controls hidden">
+      <label class="toggle-label">
+        <input type="checkbox" id="auto-shutdown" disabled autocomplete="off">
+        <span class="toggle-switch"></span>
+        <span>完成任务自动关机</span>
+      </label>
+      <div class="hint" id="shutdown-hint">需要新版 Windows 应用与应用内的插件。</div>
     </div>
 
     <!-- 视频目录 -->
@@ -140,6 +176,9 @@
           <input type="number" id="server-port" min="1" max="65535" value="3000" class="small-input" style="width:70px">
         </div>
       </div>
+      <div id="restore-wrap" class="restore-wrap hidden">
+        <button id="restore-btn" class="restore-btn">恢复上次队列</button>
+      </div>
       <div id="video-list" class="video-list"></div>
     </div>
 
@@ -148,9 +187,6 @@
       <div class="section-header">
         <span>发布队列</span>
         <span class="queue-count" id="queue-count">0</span>
-      </div>
-      <div id="restore-wrap" class="restore-wrap hidden">
-        <button id="restore-btn" class="restore-btn">恢复上次队列</button>
       </div>
       <div id="publish-queue" class="publish-queue"></div>
     </div>
@@ -162,6 +198,7 @@
     </div>
 
   </div>
+  <script src="../shared/pure.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

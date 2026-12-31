@@ -23,10 +23,10 @@ test('parseWeixinVideoName: 活动名与原创标记', () => {
   assert.deepStrictEqual(P.parseWeixinVideoName('普通视频.mp4'), { activityName: null, isOriginal: false });
 });
 
-test('自定义活动关闭时保留两个平台原有的编号处理规则', () => {
+test('抖音、视频号统一识别前置序号，保留活动内的数字', () => {
   assert.strictEqual(P.customActivityName({ customActivity: '不应使用' }), null);
   for (const file of ['01-小游戏-开心消消乐.mp4', '002小游戏-开心消消乐.mp4']) {
-    assert.strictEqual(P.parseTaskFromName(file), null);
+    assert.strictEqual(P.parseTaskFromName(file).searchTerm, '开心消消乐');
     assert.strictEqual(P.parseWeixinVideoName(file).activityName, '开心消消乐');
   }
   assert.strictEqual(P.parseTaskFromName('小游戏-开心消消乐-01.mp4').searchTerm, '开心消消乐-01');
@@ -95,4 +95,32 @@ test('mimeForName: 按扩展名映射', () => {
   assert.strictEqual(P.mimeForName('a.MOV'), 'video/quicktime');
   assert.strictEqual(P.mimeForName('a.webm'), 'video/webm');
   assert.strictEqual(P.mimeForName('noext'), 'video/mp4');
+});
+
+test('编号、活动尾部分隔符、推广、数字及空活动名', () => {
+  assert.strictEqual(P.parseTaskFromName('001. 小游戏-挑战2.0推广_- .MOV').searchTerm, '挑战2.0');
+  assert.strictEqual(P.parseWeixinVideoName('001. 小游戏-挑战2.0推广_- .MOV').activityName, '挑战2.0推广');
+  for (const name of ['小游戏-.mp4', '小游戏-__-.mov', '001小游戏-  .avi']) {
+    assert.strictEqual(P.parseTaskFromName(name), null);
+    assert.strictEqual(P.parseWeixinVideoName(name).activityName, null);
+  }
+});
+
+test('拆分优先于共同活动，自定义词不去掉推广', () => {
+  const options = { customActivityEnabled: true, customActivity: '共同', splitActivityEnabled: true,
+    douyinActivity: ' 星图推广 ', weixinActivity: '新活动' };
+  assert.strictEqual(P.customActivityName(options, 'douyin'), '星图推广');
+  assert.strictEqual(P.customActivityName(options, 'weixin'), '新活动');
+  assert.throws(() => P.customActivityName({ ...options, weixinActivity: '' }, 'weixin'));
+  assert.strictEqual(P.customActivityName({ ...options, splitActivityEnabled: false }, 'weixin'), '共同');
+});
+
+test('多选保留视频顺序，两个平台的定时从各自第一条开始，恢复不重发', () => {
+  const videos = [{ name: '2.mp4' }, { name: '1.mp4' }];
+  const tasks = P.publishTasks(videos, ['weixin', 'douyin']);
+  assert.deepEqual(tasks.map(t => [t.platform, t.name, t.platformIndex, t.platformTotal]),
+    [['douyin', '2.mp4', 0, 2], ['douyin', '1.mp4', 1, 2], ['weixin', '2.mp4', 0, 2], ['weixin', '1.mp4', 1, 2]]);
+  const rest = P.publishTasks(videos, ['weixin', 'douyin'], new Set([P.taskKey(tasks[0])]));
+  assert.deepEqual(rest.map(P.taskKey), tasks.slice(1).map(P.taskKey));
+  assert.strictEqual(rest[0].platformTotal, 1);
 });

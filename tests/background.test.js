@@ -39,7 +39,7 @@ async function startWorker(state, { missingTab = false, onMessage = () => ({}) }
     runtime: { onMessage: { addListener: fn => { listeners.message = fn; } }, sendMessage: async () => {} }
   };
   const context = vm.createContext({
-    chrome, setTimeout: fn => queueMicrotask(fn), clearTimeout() {},
+    chrome, crypto: require('node:crypto'), AbortSignal, setTimeout: fn => queueMicrotask(fn), clearTimeout() {},
     fetch: async (_url, options) => { records.push(JSON.parse(options.body)); },
     importScripts: file => load(path.resolve(path.dirname(worker), file))
   });
@@ -190,4 +190,98 @@ test('仅当前任务的页面可以委托短等待，无法为其他标签页�
   assert.equal(await wait(42, 500), true);
   assert.equal(await wait(101, 500), false);
   assert.equal(await wait(42, 999999), false);
+});
+
+test('超时和明确失败独立控制，同一条任务交替失败也受重试上限保护', async () => {
+  for (const [autoRetry, retryFailure, timedOut] of [[false, true, true], [true, false, false], [true, true, true], [false, true, false]]) {
+    const start = queue('uploading');
+    Object.assign(start.settings, { autoRetry, retryFailure });
+    const { state, created, context, alarms } = await startWorker(start);
+    if (timedOut) await context.handlePublishTimeout();
+    else await context.handlePublishCompleted({ status: 'failed' });
+    const retries = timedOut ? autoRetry : retryFailure;
+    assert.equal(created.length, retries ? 1 : 0);
+    if (retries) {
+      assert.equal(state.stage, 'idle');
+      assert.equal(state.currentIndex, 0);
+      assert.equal(state.retryCounts[0], 1);
+      assert.ok(alarms.has('vpe-publish-timeout'));
+      await context.handlePublishCompleted({ status: 'failed', timedOut: !timedOut });
+    }
+    assert.equal(state.currentIndex, 1);
+    assert.equal(state.publishRecords.length, 1);
+    assert.equal(state.publishRecords[0].status, 'failed');
+  }
+});
+
+test('重复提交请求只允许当前标签页的一个框架点击，随后超时不重发', async () => {
+  const { state, context, listeners, storage, created } = await startWorker(queue('filling'));
+  const submit = (id, frameId) => new Promise(resolve => listeners.message(
+    { action: 'beginSubmit', videoIndex: 0 }, { tab: { id }, frameId }, resolve));
+  assert.equal(await submit(41, 0), false);
+  assert.deepEqual(await Promise.all([submit(42, 1), submit(42, 2)]), [true, false]);
+  assert.equal(storage._vpe_last_queue.statuses['A.mp4'], 'submitted');
+  listeners.message({ action: 'douyinPublishDone', status: 'failed' }, { tab: { id: 42 }, frameId: 2 }, () => {});
+  await context.handlePublishTimeout();
+  assert.equal(state.currentIndex, 0);
+  await context.handlePublishTimeout();
+  assert.equal(state.publishRecords[0].status, 'unknown');
+  assert.deepEqual(created, []);
+});
+
+test('双平台顺序推进，仅最后打开统计页，停止后只排除已成功平台', async () => {
+  for (const stop of [false, true]) {
+    const { context, created, records, storage, listeners, alarms } = await startWorker();
+    const tasks = context.VPEPure.publishTasks([{ name: '同名.mp4' }], ['douyin', 'weixin']);
+    await context.handleStartPublishFlow({ videos: tasks, settings: {}, platform: 'douyin' });
+    const state = vm.runInContext('publishState', context);
+    state.expectedTimestamp = 777;
+    await context.handlePublishCompleted({ status: 'success', videoIndex: 0 });
+    assert.equal(created.length, 1);
+    listeners.alarm({ name: 'vpe-publish-next', scheduledTime: alarms.get('vpe-publish-next').when });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state.platform, 'weixin');
+    assert.equal(state.expectedTimestamp, null);
+    assert.match(created[1], /channels\.weixin/);
+    if (stop) {
+      const res = await context.stopPublishCompletely();
+      assert.deepEqual([...res.excludedKeys], [context.VPEPure.taskKey(tasks[0])]);
+      assert.equal(created.length, 2);
+    } else {
+      await context.handlePublishCompleted({ status: 'success', videoIndex: 1 });
+      assert.equal(created.length, 3);
+      assert.match(created[2], /localhost:3000\/\?batch=/);
+    }
+    assert.equal(records.length, 2);
+    assert.equal(records[0].platform, 'douyin');
+    assert.equal(records[1].platform, 'weixin');
+    assert.equal(records[0].batchId, records[1].batchId);
+    const statuses = storage._vpe_last_queue.statuses;
+    assert.equal(statuses[context.VPEPure.taskKey(tasks[0])], 'success');
+    assert.equal(statuses[context.VPEPure.taskKey(tasks[1])], stop ? 'unpublished' : 'success');
+  }
+});
+
+test('Windows 仅全部成功且本次显式开启才申请倒计时，Mac、失败、停止、缺失记录都不触发', async () => {
+  for (const testCase of ['success', 'off', 'mac', 'failed', 'unknown', 'stop', 'writeError']) {
+    const { context, created } = await startWorker();
+    const calls = [];
+    context.chrome.runtime.getPlatformInfo = async () => ({ os: testCase === 'mac' ? 'mac' : 'win' });
+    context.chrome.runtime.getURL = () => 'chrome-extension://app/secret';
+    context.fetch = async (url, options) => {
+      if (url.startsWith('chrome-extension:')) return { json: async () => ({ token: 'private-session' }) };
+      if (url.endsWith('/api/publish-record')) return { ok: testCase !== 'writeError' };
+      const body = JSON.parse(options.body);
+      calls.push(body.action);
+      return { ok: true, json: async () => ({ ready: true, ticket: 'test-ticket' }) };
+    };
+    await context.handleStartPublishFlow({ videos: [{ name: 'a.mp4' }], platform: 'douyin',
+      settings: { autoShutdown: !['off', 'mac'].includes(testCase) } });
+    if (testCase === 'stop') await context.stopPublishCompletely();
+    else await context.handlePublishCompleted({ status: ['failed', 'unknown'].includes(testCase) ? testCase : 'success' });
+    assert.equal(calls.includes('prepare'), testCase === 'success');
+    assert.equal(created.some(url => url.includes('#shutdown=test-ticket')), testCase === 'success');
+    assert.equal(created.some(url => url.includes('private-session')), false);
+    if (testCase === 'mac') assert.equal(calls.length, 0);
+  }
 });

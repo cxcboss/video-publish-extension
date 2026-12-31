@@ -181,10 +181,13 @@ test('历史页保留 Windows 路径和带引号的文件名，不拼到点击�
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record)
   });
   const html = await (await fetch(`${baseUrl()}/`)).text();
-  assert.ok(html.includes('data-video-path="C:\\Users\\测试\\Tom&#39;s"'));
-  assert.ok(html.includes('data-video-name="A&amp;B&#39;s.mp4"'));
-  assert.ok(html.includes('data-action="retry"'));
-  assert.doesNotMatch(html, /onclick="(?:playVideo|addRetry)\(/);
+  assert.ok(!html.includes(record.videoName));
+  assert.ok(html.includes('src="/history.js"'));
+  const data = await (await fetch(baseUrl() + '/api/publish-history?view=history&status=failed')).json();
+  assert.strictEqual(data.history[0].videoPath, record.videoPath);
+  assert.strictEqual(data.history[0].videoName, record.videoName);
+  const script = await (await fetch(baseUrl() + '/history.js')).text();
+  assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML/);
 });
 
 test('重发队列只移除已导入的视频，保留同名异目录和新增条目', async () => {
@@ -213,9 +216,9 @@ test('手动停止的记录标为未发布，包括历史列表和分页展示',
     body: JSON.stringify({ videoName: '停止.mp4', videoPath: tmpDir, status: 'unknown', stopped: true })
   });
   assert.strictEqual((await result.json()).record.status, 'unpublished');
-  const html = await (await fetch(baseUrl())).text();
-  assert.match(html, /未发布<\/span>/);
-  assert.match(html, /record\.status === 'unpublished' \? '未发布'/);
+  const data = await (await fetch(baseUrl() + '/api/publish-history?view=history&status=unpublished')).json();
+  assert.strictEqual(data.history[0].videoName, '停止.mp4');
+  assert.strictEqual(data.stats.totals.all.success, 2);
 });
 
 test('系统选择器不接受普通网页、无来源或格式不正确的请求', async () => {
@@ -237,4 +240,123 @@ test('内置目录浏览保留本机父路径和中文目录', async () => {
   const result = await (await fetch(baseUrl() + '/api/directories?path=' + encodeURIComponent(tmpDir))).json();
   assert.strictEqual(result.parentPath, path.dirname(tmpDir));
   assert.ok(result.directories.some(d => d.path === folder));
+});
+
+test('统计范围、成功计数、同一文件双平台与跨页筛选', () => {
+  const { historyPage } = require(path.join(SERVER_DIR, 'insights.js'));
+  const now = new Date().toISOString();
+  const sample = (platform, status, batchId = 'b1') => ({
+    platform, status, batchId, videoName: '同名.mp4', videoPath: '/movies', publishTime: now
+  });
+  const rows = [sample('douyin', 'success'), sample('weixin', 'success'), sample('weixin', 'failed'),
+    sample('douyin', 'unknown'), sample('weixin', 'unpublished'), sample('weixin', 'success', 'b0')];
+  const query = { scope: 'batch', batch: 'b1', q: '同名', platform: 'weixin' };
+  const result = historyPage(rows, query, 1, 1);
+  assert.strictEqual(result.total, 3);
+  assert.strictEqual(result.history[0].status, 'failed');
+  assert.deepStrictEqual(result.stats.totals.batch, { count: 5, success: 2, douyin: 1, weixin: 1, scheduled: 0, files: 1 });
+  assert.strictEqual(result.stats.totals.all.success, 3);
+  assert.strictEqual(result.stats.days.length, 7);
+  assert.strictEqual(historyPage(rows, { ...query, status: 'other' }, 0, 2).total, 2);
+});
+
+test('真实服务拒绝普通站点、平台页面、无凭据的扩展及直接操作文件', async () => {
+  for (const route of ['/api/desktop/session', '/api/shutdown/activate', '/api/publish-record/1/trash/confirm']) {
+    for (const origin of ['', baseUrl(), 'https://channels.weixin.qq.com', 'chrome-extension://' + 'a'.repeat(32)]) {
+      const r = await fetch(baseUrl() + route, { method: 'POST', headers: {
+        Origin: origin, 'Content-Type': 'application/json'
+      }, body: JSON.stringify({ videoPath: tmpDir, videoName: '测试视频.mp4', action: 'prepare' }) });
+      assert.strictEqual(r.status, 403);
+    }
+  }
+  assert.ok(fs.existsSync(videoFile));
+});
+
+// 只注入虚拟时间、计数器和临时文件，所有操作系统上均不会执行关机或回收命令。
+test('一次性关机凭据、60 秒倒计时、取消与回收站确认均受校验', async t => {
+  const { createPowerTimer, registerDesktop, rememberFile } = require(path.join(SERVER_DIR, 'desktop.js'));
+  const express = require(path.join(SERVER_DIR, 'node_modules/express'));
+  const router = express();
+  router.use(express.json());
+  const fake = { now: 0, count: 0,
+    setTimeout(fn, ms) { this.fn = fn; this.delay = ms; return 1; },
+    clearTimeout() { this.fn = null; }
+  };
+  const power = createPowerTimer(() => { fake.count++; }, fake, () => fake.now);
+  const extensions = ['.mp4'];
+  const record = { id: 1, videoPath: fs.realpathSync.native(tmpDir), videoName: path.basename(videoFile),
+    batchId: 'test-batch', status: 'success', publishTime: new Date().toISOString() };
+  record.fileSignature = rememberFile(record, extensions);
+  assert.ok(record.fileSignature);
+  const history = [record, { ...record, id: 2, status: 'unknown' }];
+  const moved = [];
+  const token = 'test-token';
+  registerDesktop(router, {
+    loadHistory: () => history, saveHistory() {}, extensions, token, power,
+    recycle: file => moved.push(file)
+  });
+  const listener = router.listen(0, '127.0.0.1');
+  await new Promise(resolve => listener.once('listening', resolve));
+  t.after(() => listener.close());
+  const port = listener.address().port;
+  const post = async (url, data = {}, ext = false) => {
+    const result = await rawRequest({ host: '127.0.0.1', port, path: url, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': ext ? 'cross-site' : 'same-origin',
+        Origin: ext ? 'chrome-extension://' + 'a'.repeat(32) : 'http://127.0.0.1:' + port },
+      body: JSON.stringify(data) });
+    return result.status === 200 ? JSON.parse(result.body) : result.status;
+  };
+  const request = (action, count = 2) => post('/api/desktop/session', {
+    action, count, batchId: record.batchId, token
+  }, true);
+  const activate = ticket => post('/api/shutdown/activate', { ticket });
+  assert.strictEqual(await request('prepare'), 409);
+  assert.strictEqual(await post('/api/desktop/session', { action: 'begin', token }), 403);
+  assert.strictEqual((await request('begin')).ready, true);
+  assert.strictEqual(await request('prepare'), 409);
+  history[1].status = 'success';
+  assert.strictEqual(await request('prepare', 1), 409);
+  const expired = await request('prepare');
+  fake.now += 31000;
+  assert.strictEqual(await activate(expired.ticket), 409);
+  for (const action of ['cancel', 'replace', 'finish']) {
+    await request('begin');
+    const { ticket } = await request('prepare');
+    assert.strictEqual(power.status().state, 'idle');
+    assert.strictEqual(await activate('other'), 409);
+    assert.strictEqual((await activate(ticket)).remaining, 60000);
+    assert.strictEqual(fake.delay, 60000);
+    assert.strictEqual(await activate(ticket), 409);
+    fake.now += 59999;
+    assert.strictEqual(power.status().remaining, 1);
+    assert.strictEqual(fake.count, 0);
+    if (action === 'cancel') {
+      assert.strictEqual((await post('/api/shutdown/cancel')).state, 'idle');
+      assert.strictEqual(fake.fn, null);
+    } else if (action === 'replace') {
+      await request('begin');
+      assert.strictEqual(fake.fn, null);
+    } else {
+      fake.now++;
+      await fake.fn();
+      assert.strictEqual(fake.count, 1);
+    }
+  }
+
+  const trash = '/api/publish-record/1/trash/';
+  assert.strictEqual(await post(trash + 'check', {}, true), 403);
+  assert.strictEqual(await post(trash + 'confirm', { path: videoFile }), 409);
+  const first = await post(trash + 'check');
+  assert.strictEqual(first.references, 2);
+  fs.appendFileSync(videoFile, 'changed');
+  assert.strictEqual(await post(trash + 'confirm', first), 409);
+  assert.strictEqual(moved.length, 0);
+  record.fileSignature = rememberFile(record, extensions);
+  const next = await post(trash + 'check');
+  assert.strictEqual((await post(trash + 'confirm', next)).success, true);
+  assert.strictEqual(moved.length, 1);
+  assert.ok(history.every(r => r.trashed));
+  assert.strictEqual(await post(trash + 'confirm', next), 404);
+  assert.strictEqual(moved.length, 1);
+  assert.ok(fs.existsSync(videoFile));
 });

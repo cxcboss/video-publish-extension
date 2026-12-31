@@ -36,4 +36,9 @@ flutter:
     - assets/chrome-extension/icons/icon48.png
     - assets/chrome-extension/icons/icon128.png
     - assets/local-server/server.js
+    - assets/local-server/desktop.js
+    - assets/local-server/history.html
+    - assets/local-server/history.css
+    - assets/local-server/history.js
+    - assets/local-server/insights.js
     - assets/local-server/package.json

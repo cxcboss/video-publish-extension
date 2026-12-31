@@ -39,8 +39,8 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
-# The local service starts this helper only when a folder is requested.
+# Native folder picker and recycle bin operations.
 add_executable(video-folder-picker "folder_picker.cpp")
 target_compile_features(video-folder-picker PRIVATE cxx_std_17)
 target_compile_options(video-folder-picker PRIVATE /utf-8)
-target_link_libraries(video-folder-picker PRIVATE ole32 uuid)
+target_link_libraries(video-folder-picker PRIVATE ole32 uuid shell32)
