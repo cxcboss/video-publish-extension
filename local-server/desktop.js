@@ -87,6 +87,7 @@ function registerDesktop(app, { loadHistory, saveHistory, extensions,
   token = session, power = createPowerTimer(() => run(path.join(process.env.SystemRoot, 'System32', 'shutdown.exe'),
     ['/s', '/t', '0'], { windowsHide: true })) }) {
 
+  let activeBatch;
   app.post('/api/desktop/session', (req, res) => {
     if (!token || !/^chrome-extension:\/\/[a-p]{32}$/.test(req.headers.origin || '') ||
         !req.is('application/json') || req.body?.token !== token) return res.sendStatus(403);
@@ -94,7 +95,13 @@ function registerDesktop(app, { loadHistory, saveHistory, extensions,
     const { action, batchId, count } = req.body;
     if (action === 'check') return res.json({ ready: true });
     if (typeof batchId !== 'string' || !batchId || batchId.length > 64) return res.sendStatus(400);
+    if (action === 'stop' && activeBatch === batchId) {
+      power.cancel();
+      activeBatch = null;
+      return res.json({ stopped: true });
+    }
     if (action === 'begin') {
+      activeBatch = batchId;
       power.begin(batchId);
       return res.json({ ready: true });
     }

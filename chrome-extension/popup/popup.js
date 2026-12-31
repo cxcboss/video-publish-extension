@@ -244,7 +244,8 @@ class PopupController {
         this.excluded.clear();
         this.videos = sorted;
         this.selectedVideos = [...sorted]; // 初次加载默认全选
-        this.renderVideoList(sorted);
+        if (this.isPublishing && this.taskQueue.length) this.restoreSelection(this.taskQueue);
+        else this.renderVideoList(sorted);
         this.renderQueue();
         this.updateStatus(`已加载 ${sorted.length} 个视频`);
       } else {
@@ -287,9 +288,10 @@ class PopupController {
 
   renderVideoList(videos) {
     const c = document.getElementById('video-list');
+    const selected = new Set(this.selectedVideos);
     c.innerHTML = videos.map((v, i) => `
       <div class="video-item" data-index="${i}" draggable="true">
-        <input type="checkbox" id="v-${i}" ${this.selectedVideos.includes(v) ? 'checked' : ''}>
+        <input type="checkbox" id="v-${i}" ${selected.has(v) ? 'checked' : ''}>
         <span class="idx">${i+1}</span>
         <span class="name" title="${this.escapeHtml(v.name)}">${this.escapeHtml(v.name)}</span>
         <span class="size">${this.videoNote(v) || this.fmtSize(v.size)}</span>
@@ -474,11 +476,6 @@ class PopupController {
     document.getElementById('progress-fill').style.width = '0%';
   }
 
-  updateQueueStatus(index, status) {
-    this.videoStatuses[index] = status;
-    this.renderQueue();
-  }
-
   listenProgress() {
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg.action === 'progressUpdate') this.handleProgressUpdate(msg);
@@ -487,12 +484,14 @@ class PopupController {
 
   handleProgressUpdate(msg) {
     if (!this.isPublishing || this.stopping) return;
-    const { step, detail, current, total, videoIndex, status, done,
+    const { step, current, total, videoIndex, status, done,
             platformName, totalVideos, publishStartTime, retryCount, timeoutSeconds } = msg;
-    if (!done && videoIndex !== undefined && status) this.updateQueueStatus(videoIndex, status);
-    if (videoIndex !== undefined && retryCount !== undefined) {
-      this.videoRetries[videoIndex] = retryCount;
-      this.renderQueue();
+    if (!done && videoIndex !== undefined && videoIndex < this.taskQueue.length) {
+      const changed = (status && status !== this.videoStatuses[videoIndex]) ||
+        (retryCount !== undefined && this.videoRetries[videoIndex] !== retryCount);
+      if (status) this.videoStatuses[videoIndex] = status;
+      if (retryCount !== undefined) this.videoRetries[videoIndex] = retryCount;
+      if (changed) this.renderQueue();
     }
 
     if (step) {
@@ -500,7 +499,8 @@ class PopupController {
       const pct = total > 0 ? Math.round((current / total) * 100) : 0;
       document.getElementById('progress-fill').style.width = pct + '%';
       document.getElementById('progress-step').textContent = step;
-      document.getElementById('progress-detail').textContent = detail || `${current} / ${total}`;
+      document.getElementById('progress-detail').textContent =
+        `${Math.min((videoIndex ?? 0) + 1, this.taskQueue.length)} / ${this.taskQueue.length} 个任务`;
     }
 
     if (status === 'publishing' && !done) {
@@ -660,7 +660,7 @@ class PopupController {
         if (this.stopping || before !== this.isPublishing || this.finishTimer) return;
         if (s?.isPublishing && !this.isPublishing) {
           this.taskQueue = s.videos.map(v => ({ ...v, platform: v.platform || s.platform }));
-          this.setPlatforms(this.taskQueue.map(v => v.platform));
+          this.restoreSelection(this.taskQueue);
           const records = new Map(s.publishRecords.map(r => [VPEPure.taskKey({ name: r.videoName, platform: r.platform }), r.status]));
           this.videoStatuses = this.taskQueue.map((v, i) => i < s.currentIndex
             ? (records.get(VPEPure.taskKey(v)) === 'success' ? 'done' : 'error')
@@ -797,27 +797,38 @@ class PopupController {
     }
   }
 
+  restoreSelection(tasks, pending = tasks) {
+    const order = new Map([...new Set(tasks.map(v => v.name))].map((name, i) => [name, i]));
+    const names = new Set(pending.map(v => v.name));
+    this.videos.sort((a, b) => (order.get(a.name) ?? Infinity) - (order.get(b.name) ?? Infinity));
+    this.selectedVideos = this.videos.filter(v => names.has(v.name));
+    if (pending[0]?.platform) {
+      this.setPlatforms(pending.map(v => v.platform));
+      const keys = new Set(pending.map(VPEPure.taskKey));
+      // 恢复部分双平台任务时，不能把另一平台已完成的文件重新组合进队列。
+      const platforms = new Set(tasks.map(v => v.platform));
+      for (const name of order.keys()) {
+        for (const platform of platforms) {
+          const key = VPEPure.taskKey({ platform, name });
+          if (!keys.has(key)) this.excluded.add(key);
+        }
+      }
+    }
+    this.renderVideoList(this.videos);
+  }
+
   async restoreLastQueue() {
     if (!this.lastQueue) return;
     const q = this.lastQueue;
     const pending = this.pendingVideos();
-    const pendingNames = new Set(pending.map(v => v.name));
-    if (!pendingNames.size) return;
+    if (!pending.length) return;
     if (q.videoPath) {
       document.getElementById('video-path').value = q.videoPath;
       this.videoPath = q.videoPath;
       await this.loadVideos(q.videoPath);
     }
     if (q.videoPath !== this.videoPath || !this.videos.length) return;
-    const keys = new Set(pending.map(VPEPure.taskKey));
-    if (pending[0].platform) {
-      this.setPlatforms(pending.map(v => v.platform));
-      for (const v of q.videos) if (!keys.has(VPEPure.taskKey(v))) this.excluded.add(VPEPure.taskKey(v));
-    }
-    const order = new Map([...new Set(q.videos.map(v => v.name))].map((name, i) => [name, i]));
-    this.videos.sort((a, b) => (order.get(a.name) ?? Infinity) - (order.get(b.name) ?? Infinity));
-    this.selectedVideos = this.videos.filter(v => pendingNames.has(v.name));
-    this.renderVideoList(this.videos);
+    this.restoreSelection(q.videos, pending);
     this.lastQueue = null;
     this.renderRestoreButton();
     this.updateStatus(`已恢复 ${this.selectedVideos.length} 个未完成视频`);

@@ -319,7 +319,7 @@ test('一次性关机凭据、60 秒倒计时、取消与回收站确认均受�
   const expired = await request('prepare');
   fake.now += 31000;
   assert.strictEqual(await activate(expired.ticket), 409);
-  for (const action of ['cancel', 'replace', 'finish']) {
+  for (const action of ['cancel', 'replace', 'stop', 'finish']) {
     await request('begin');
     const { ticket } = await request('prepare');
     assert.strictEqual(power.status().state, 'idle');
@@ -332,6 +332,9 @@ test('一次性关机凭据、60 秒倒计时、取消与回收站确认均受�
     assert.strictEqual(fake.count, 0);
     if (action === 'cancel') {
       assert.strictEqual((await post('/api/shutdown/cancel')).state, 'idle');
+      assert.strictEqual(fake.fn, null);
+    } else if (action === 'stop') {
+      assert.strictEqual((await request('stop')).stopped, true);
       assert.strictEqual(fake.fn, null);
     } else if (action === 'replace') {
       await request('begin');

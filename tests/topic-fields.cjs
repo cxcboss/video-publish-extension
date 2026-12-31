@@ -30,6 +30,7 @@ module.exports = async function testTopicFields(context, extension) {
       const noop = () => {};
       const input = document.querySelector('input');
       const p = window.publisher;
+      const actualClick = p.clickPublish.bind(p);
       Object.assign(p, {
         overrides: {}, notifyProgress: noop, reportStage: noop, reportPublishDone: noop,
         delay: noop, waitForDomReady: noop, waitForPageReady: noop, waitForUploadComplete: () => true,
@@ -70,13 +71,40 @@ module.exports = async function testTopicFields(context, extension) {
         await p.doUpload(input, { videos: [{ name: '123.mp4' }], videoIndex: 0, totalVideos: 1,
           settings: { ...manual, customTopicsEnabled: true, customTopics: custom } });
       }
+      // 真正的按钮查找与点击，在本地空白页面验证授权、拒绝、按钮缺失三种情况。
+      const submit = document.createElement('button');
+      submit.textContent = '发布';
+      document.body.appendChild(submit);
+      let clicks = 0, grant = false;
+      submit.addEventListener('click', () => clicks++);
+      window.chrome.runtime = { sendMessage: async msg => msg.action === 'beginSubmit' && msg.videoIndex === 3 && grant };
+      p.verifyPublishAfterClick = () => ({ status: 'success' });
+      const click = () => platform === 'weixin' ? actualClick('测试.mp4', 3, 4) : actualClick(3);
+      await click();
+      const denied = p.aborted && clicks === 0;
+      p.aborted = false;
+      grant = true;
+      await click();
+      submit.remove();
+      p.clickedPublish = false;
+      if (platform === 'douyin') {
+        p.clickPublish = actualClick;
+        try {
+          await p.publishSingleVideo({ name: '普通.mp4' }, {}, '/test', 0, 1);
+          throw Error('缺少按钮时没有上报失败');
+        } catch (error) {
+          if (!error.message.includes('未找到可用的发布按钮') || p.clickedPublish) throw error;
+        }
+      }
       field.remove();
       let stopped = false;
       try {
         await p.publishSingleVideo({ name: '测试.mp4' }, { customTopicsEnabled: true, customTopics: custom }, '/test', 0, 1);
       } catch (err) { stopped = /未找到自定义话题/.test(err.message); }
-      return { calls, searches, originalCount, stopped, focused: document.hasFocus(), hidden: document.hidden };
+      return { calls, searches, originalCount, stopped, clicks, denied, focused: document.hasFocus(), hidden: document.hidden };
     }, { platform, custom });
+    assert.equal(results.denied, true);
+    assert.equal(results.clicks, 1);
     assert.equal(results.focused, false);
     assert.equal(results.stopped, true);
     const taskText = platform === 'douyin' ? '#抖音小游戏' : defaultText;

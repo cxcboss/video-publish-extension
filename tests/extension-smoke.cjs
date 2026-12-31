@@ -208,6 +208,7 @@ async function main() {
     await page.click('#publish-btn');
     assert.deepEqual(errors, []);
     await require('./topic-fields.cjs')(context, extension);
+    await require('./history-page.cjs')(context, base, path.join(root, '目录一'));
     console.log('已验证扩展后台、侧边栏、服务连接和跨目录重发队列');
   } finally {
     await context?.close();

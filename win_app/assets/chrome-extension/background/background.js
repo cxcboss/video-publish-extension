@@ -54,6 +54,7 @@ async function persistState() {
         platform: publishState.platform,
         commandSent: publishState.commandSent,
         scheduledTime: publishState.scheduledTime,
+        taskScheduledTime: publishState.taskScheduledTime,
         originalScheduledTime: publishState._originalScheduledTime || null,
         expectedTimestamp: publishState.expectedTimestamp,
         debuggerAttached: publishState.debuggerAttached,
@@ -335,16 +336,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .catch(e => sendResponse({ success: false, error: e.message }));
       return true;
     case 'getPublishState':
-      sendResponse({ ...publishState, isPublishing: publishState.isPublishing || (publishState.finishing && !publishState.stopped) });
+      sendResponse({ ...publishState, isPublishing: !!(publishState.isPublishing || (publishState.finishing && !publishState.stopped)) });
       break;
     case 'stopPublish':
       if (!stopping) stopping = stopPublishCompletely().finally(() => { stopping = null; });
       stopping.then(sendResponse).catch(() => sendResponse({ success: false }));
       return true;
     case 'ping': sendResponse({ ready: true, state: publishState }); break;
-    case 'getScheduledTime':
-      sendResponse({ scheduledTime: calculateScheduledTime(message.videoIndex, message.firstVideoScheduled) });
+    case 'getScheduledTime': {
+      const scheduledTime = calculateScheduledTime(message.videoIndex, message.firstVideoScheduled);
+      if (sender.tab && isCurrent(publishState, sender.tab.id)) publishState.taskScheduledTime = scheduledTime;
+      sendResponse({ scheduledTime });
       break;
+    }
     case 'setExpectedTimestamp':
       publishState.expectedTimestamp = message.timestamp;
       sendResponse({ success: true });
@@ -421,6 +425,8 @@ async function stopPublishCompletely() {
   cancelWaits();
   if (run.nextVideoTimer) clearTimeout(run.nextVideoTimer);
   const cleanup = [clearSkipNames(), clearPersistedState(), setAbortFlag()];
+  // 若统计页恰好正在打开，同步撤销该批次还未使用的票据和已启动的倒计时。
+  if (run.finishing && run.settings.autoShutdown) cleanup.push(desktopRequest('stop', run));
   if (run.closingTabId) cleanup.push(chrome.tabs.remove(run.closingTabId).catch(() => {}));
   run.closingTabId = null;
   if (tabId) {
@@ -558,6 +564,7 @@ async function publishNextVideo() {
   run.submittingFrame = null;
   run.clickedPublish = run.verifyWaited = false;
   run.expectedTimestamp = null;
+  run.taskScheduledTime = null;
   console.log('[BG] 发布:', publishState.currentIndex, video.name);
   sendProgress(`发布中: ${video.name}`, 'publishing', publishState.currentIndex, publishState.videos.length);
 
@@ -684,8 +691,7 @@ async function finishAllPublish() {
   if (run.settings.autoShutdown === true && !run.stopped && saved && allSuccess) {
     ticket = (await desktopRequest('prepare', run))?.ticket;
   }
-  run.finishing = false;
-  if (run.stopped || publishState !== run) return;
+  if (run.stopped || publishState !== run) { run.finishing = false; return; }
   let summary = allSuccess ? '全部完成' : '已结束，部分任务未成功';
   if (run.settings.autoShutdown && !ticket) summary += '，未启动关机';
   if (!saved) summary += '，部分记录未保存';
@@ -693,6 +699,7 @@ async function finishAllPublish() {
   const hash = ticket ? '#shutdown=' + encodeURIComponent(ticket) : '';
   try { await chrome.tabs.create({ url: base + '/' + query + hash }); }
   catch (_) { summary += '，未打开统计页'; }
+  run.finishing = false;
   if (publishState === run && !run.stopped) sendProgress(summary, 'done', 1, 1, true);
 }
 
@@ -767,7 +774,7 @@ async function handlePublishCompleted(message) {
     videoName, videoPath: message.videoPath || publishState.videoPath || '',
     platform: publishState.platform, publishTime: new Date().toISOString(),
     status, submitted, error: status === 'success' ? '' : (message.error || '发布失败'),
-    scheduled: message.scheduled || false, scheduledTime: publishState.scheduledTime
+    scheduled: message.scheduled || false, scheduledTime: message.scheduled ? run.taskScheduledTime || run.scheduledTime : null
   });
   updateLastQueueStatus(run.videos[idx], submitted && status === 'failed' ? 'submitted' : status);
   run.submittingFrame = null;
