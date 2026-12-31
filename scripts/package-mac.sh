@@ -40,7 +40,17 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 ln -s /Applications "$stage/Applications"
 dmg="dist/video-publisher-v$version-mac-arm64.dmg"
-hdiutil create -volname "AI视频发布助手" -srcfolder "$stage" -ov -format ULMO "$dmg"
+# 构建机有时暂时占用新生成的卷，只在 Resource busy 时有限重试。
+for attempt in 1 2 3; do
+  if hdiutil create -volname "AI视频发布助手" -srcfolder "$stage" -ov -format ULMO "$dmg" \
+       >"$RUNNER_TEMP/create-dmg.log" 2>&1; then
+    cat "$RUNNER_TEMP/create-dmg.log"
+    break
+  fi
+  cat "$RUNNER_TEMP/create-dmg.log" >&2
+  if [[ "$attempt" == 3 ]] || ! grep -qi 'resource busy' "$RUNNER_TEMP/create-dmg.log"; then exit 1; fi
+  sleep "$((attempt * 5))"
+done
 hdiutil verify "$dmg"
 
 # 从打包好的只读映像运行服务测试，确保不依赖仓库或本机 npm。

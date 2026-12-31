@@ -58,8 +58,10 @@ module.exports = async function testHistory(context, base, videoPath) {
   await page.selectOption('#platform', 'weixin');
   await page.waitForFunction(() => document.querySelectorAll('.history-item').length === 1);
   await page.click('.trash');
+  await page.waitForSelector('#confirm[open]');
   assert.match(await page.innerText('#confirm-info'), /2 条记录共用/);
   await page.keyboard.press('Escape');
+  await page.waitForSelector('#confirm', { state: 'hidden' });
   assert.equal(moved, 0);
   const mediaRequest = page.waitForRequest(r => r.url().includes('/api/video/file?'));
   await page.click('.preview-icon');
