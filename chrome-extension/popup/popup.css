@@ -21,7 +21,7 @@ html, body { height: 100%; overflow: hidden; }
 }
 
 body {
-  width: 380px; min-height: 100vh;
+  width: min(100%, 380px); min-height: 100vh;
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif;
   background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
 }
@@ -95,6 +95,11 @@ body {
 .open-link-btn:hover { border-color: var(--accent); color: var(--accent); }
 
 .row-between { display: flex; justify-content: space-between; align-items: center; }
+@media (max-width: 340px) {
+  .row-between:has(#schedule-time-wrap) { flex-wrap: wrap; gap: 6px; }
+  #retry-options .row-between { flex-wrap: wrap; row-gap: 4px; }
+  #retry-options .hint { flex-basis: 100% !important; }
+}
 .inline-input { display: flex; align-items: center; gap: 6px; }
 .small-label { font-size: 11px; color: var(--text-3); margin: 0; }
 .small-input { width: 40px; padding: 3px 4px; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; background: var(--bg-input); color: var(--text); text-align: center; }

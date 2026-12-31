@@ -67,6 +67,15 @@ async function main() {
     assert.equal(await page.inputValue('#custom-topics'), text);
     assert.equal(await page.inputValue('#custom-activity'), '夏日推广');
     assert.equal(await page.isChecked('#custom-activity-enabled'), true);
+    for (const width of [280, 320, 345, 380]) {
+      await page.setViewportSize({ width, height: 720 });
+      assert.ok(await page.evaluate(() => {
+        const panel = document.getElementById('app-container');
+        return panel.scrollWidth <= innerWidth &&
+          ['publish-btn', 'browse-btn', 'custom-activity', 'custom-topics'].every(id =>
+            document.getElementById(id).getBoundingClientRect().right <= innerWidth);
+      }), '窄侧边栏超出视口 ' + width);
+    }
     await toggle.click();
     assert.equal(await page.isVisible('#custom-topics'), false);
     await toggle.click();
