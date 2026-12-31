@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -42,6 +42,6 @@ jobs:
 
       - name: Load unpacked extension in Chromium
         run: |
-          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
+          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.66.1
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium --no-shell
           NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/extension-smoke.cjs
