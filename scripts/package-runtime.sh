@@ -24,9 +24,11 @@ download() {
 case "$RUNNER_OS" in
   Windows)
     download win-x64.zip 4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366
-    unzip -q -j "$work/node-$version-win-x64.zip" "node-$version-win-x64/node.exe" "node-$version-win-x64/LICENSE" -d "$work"
-    cp "$work/node.exe" "$bin/"
-    cp "$work/LICENSE" "$service/NODE-LICENSE.txt"
+    name="node-$version-win-x64"
+    # Windows 自带的 bsdtar 支持 ZIP，Git Bash 不一定提供 unzip。
+    /c/Windows/System32/tar.exe -xf "$work/$name.zip" -C "$work" "$name/node.exe" "$name/LICENSE"
+    cp "$work/$name/node.exe" "$bin/"
+    cp "$work/$name/LICENSE" "$service/NODE-LICENSE.txt"
     ;;
   macOS)
     download darwin-arm64.tar.gz 3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b
