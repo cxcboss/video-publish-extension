@@ -4,7 +4,7 @@
 
 - 一键启动本地服务（`local-server`）
 - 安装/释放 Chrome 扩展（从 `assets/chrome-extension/` 复制）
-- 环境依赖自动安装（Node.js）
+- 正式安装程序自带 Node.js 和服务依赖。普通 Flutter 构建可使用系统 Node.js 安装依赖。
 - 系统托盘 + 开机自启
 - 版本检查更新（GitHub Releases）
 
@@ -30,7 +30,7 @@ flutter build windows --release
 
 ## 维护注意
 
-- `assets/` 下的文件不是自动生成的，发布前必须手动同步并 diff 验证
+- 发布前在仓库根目录运行 `node scripts/check-assets.mjs --sync` 同步，使用 `node scripts/check-assets.mjs` 校验。
 - 打包副本的清单：
-  - `assets/chrome-extension/`：manifest.json、background.js、douyin.js、weixin.js、popup 三件套、icons
+  - `assets/chrome-extension/`：manifest.json、background.js、douyin.js、weixin.js、shared/pure.js、popup 三件套、icons
   - `assets/local-server/`：server.js、package.json

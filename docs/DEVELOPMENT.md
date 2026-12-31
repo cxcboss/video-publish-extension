@@ -14,14 +14,15 @@
 │   └── icons/
 ├── local-server/              # Node.js 本地服务（Express）
 │   └── server.js              # 视频文件读取 + 发布历史 + 重发队列（含安全中间件）
-├── tests/                     # node:test 测试（pure.test.js / server.test.js）
+├── tests/                     # node:test 与 Chromium 加载测试
+├── scripts/                   # 打包、资源同步与 Release 附件校验
 ├── mac-app/                   # Mac 桌面工具（Swift/SwiftUI）
 ├── win_app/                   # Windows 桌面工具（Flutter）
-│   └── assets/                # ⚠️ 扩展/服务的打包副本（发布时手动同步，见 RELEASING.md）
+│   └── assets/                # 扩展/服务的打包副本（node scripts/check-assets.mjs --sync）
 ├── docs/                      # 文档
 │   ├── DEVELOPMENT.md         # 本文档
 │   └── RELEASING.md           # 版本发布准则
-├── .github/workflows/         # CI/CD（test.yml 测试 + push 自动构建 Mac/Windows）
+├── .github/workflows/         # 测试、平台构建和 Release 附件上传
 ├── CHANGELOG.md               # 更新日志
 └── README.md
 ```
@@ -75,7 +76,7 @@ MV3 Service Worker 无事件 30 秒后可能被回收，内存态全部丢失。
 
 服务监听 localhost，但浏览器任意网页可发起请求。三层防护（server.js 顶部中间件）：
 
-1. **Host 校验**：仅接受 `localhost` / `127.0.0.1` / `::1`（防 DNS rebinding）；
+1. **连接来源与 Host 校验**：仅接受回环连接，Host 必须为 `localhost` / `127.0.0.1` / `::1`；
 2. **Origin 白名单**：`chrome-extension://`、抖音/视频号创作者平台、回环地址；
    （内容脚本 fetch 携带页面 Origin，因此平台域名必须在白名单内）
 3. **Sec-Fetch-Site 校验**：无 Origin 的跨站请求（img/video/script 标签）一律 403。
@@ -117,7 +118,7 @@ node --check chrome-extension/shared/pure.js
 node --check local-server/server.js
 
 # 测试（node:test，零额外依赖）
-cd local-server && npm test   # 或 node --test tests/
+npm test --prefix local-server
 ```
 
 ## 提交约定

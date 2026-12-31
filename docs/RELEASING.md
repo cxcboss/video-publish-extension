@@ -14,108 +14,62 @@
 
 发布前必须给对应版本写一条 `CHANGELOG.md` 记录，格式见 [CHANGELOG.md](../CHANGELOG.md)。
 
-## 版本号同步点（发布前必须全部检查）
+## 发布前检查
 
-本项目有多个位置持有版本号，**遗漏任何一个都会导致各端版本不一致**：
-
-| # | 文件 | 说明 |
-|---|------|------|
-| 1 | `chrome-extension/manifest.json` → `version` | 扩展版本（**主版本号来源**） |
-| 2 | `win_app/assets/chrome-extension/manifest.json` | Windows 打包副本（随 #1 同步） |
-| 3 | `win_app/pubspec.yaml` → `version` | Windows App 版本（`X.Y.Z+1`） |
-| 4 | `.github/workflows/build-mac.yml` → `CFBundleVersion` / `CFBundleShortVersionString` | Mac App 打包版本 |
-| 5 | `chrome-extension/popup/popup.html` | 已动态读取 manifest，无需修改 |
-
-检查命令：
+1. 将 `chrome-extension/manifest.json` 的 `version` 更新为 `X.Y.Z`，`win_app/pubspec.yaml` 更新为 `X.Y.Z+1`。Mac 的 Info.plist、安装包名和侧边栏均从 manifest 获取版本。
+2. 在根目录执行下面的命令。同步脚本只复制 pubspec 声明的扩展和服务文件，包括 `shared/pure.js`。核对 diff 后提交源码与副本。
+3. 确认 `CHANGELOG.md` 已记录本版变更，提交不包含密钥、运行时数据或本地路径。在 Chrome 中检查插件加载，在桌面端检查服务启动、停止、打开插件目录和检查更新。
 
 ```bash
-grep '"version"' chrome-extension/manifest.json win_app/assets/chrome-extension/manifest.json
-grep '^version:' win_app/pubspec.yaml
-grep 'CFBundleVersion' .github/workflows/build-mac.yml
-```
-
-## win_app/assets 同步（发布前必须执行）
-
-`win_app/assets/` 是 Windows 打包时注入的扩展与本地服务副本，**不是自动生成的**，发布前必须手动同步：
-
-```bash
-# 扩展代码
-cp chrome-extension/manifest.json win_app/assets/chrome-extension/manifest.json
-cp chrome-extension/background/background.js win_app/assets/chrome-extension/background/background.js
-cp chrome-extension/content/douyin.js win_app/assets/chrome-extension/content/douyin.js
-cp chrome-extension/content/weixin.js win_app/assets/chrome-extension/content/weixin.js
-cp chrome-extension/popup/popup.js win_app/assets/chrome-extension/popup/popup.js
-cp chrome-extension/popup/popup.html win_app/assets/chrome-extension/popup/popup.html
-cp chrome-extension/popup/popup.css win_app/assets/chrome-extension/popup/popup.css
-
-# 本地服务
-cp local-server/server.js win_app/assets/local-server/server.js
-cp local-server/package.json win_app/assets/local-server/package.json
-```
-
-同步后验证一致性：
-
-```bash
-diff -q chrome-extension/background/background.js win_app/assets/chrome-extension/background/background.js
-diff -q local-server/server.js win_app/assets/local-server/server.js
-```
-
-## 发布前检查清单
-
-- [ ] 所有修改已自测（扩展在 Chrome 加载运行 / 本地服务 `node server.js`）
-- [ ] JS 语法检查通过：`node --check <file>`（所有 `.js` 文件）
-- [ ] JSON 文件有效：`manifest.json`、`package.json`
-- [ ] `CHANGELOG.md` 已添加当前版本记录
-- [ ] 版本号同步点（上文表格）全部更新
-- [ ] `win_app/assets/` 已同步并 diff 验证
-- [ ] 无敏感信息进入仓库（token、本地绝对路径、运行时数据）
-- [ ] `git status` 干净（无 `.DS_Store`、日志、临时文件）
-
-## 发布流程
-
-**核心：Release 必须附带 `chrome-extension` 压缩包**（Mac App 的更新功能依赖下载 Release 附件 zip；不带 zip 的 Release 会导致 App 内"更新插件"不可用）。zip 根目录直接是扩展内容（`manifest.json` 在根目录），参考历史格式：`chrome-extension-vX.Y.Z.zip`。
-
-```bash
-# 1. 检查并暂存
+npm ci --prefix local-server
+npm test --prefix local-server
+node scripts/check-assets.mjs --sync
+node scripts/check-assets.mjs
+git diff --check
 git status
-git add -A
-
-# 2. 提交（消息格式：vX.Y.Z: 一句话描述）
-git commit -m "v2.9.1: 修复发布失败的视频不自动重试"
-
-# 3. 打标签并推送（推送触发 GitHub Actions 构建 Mac/Windows）
-git tag v2.9.1
-git push origin main --tags
-
-# 4. 打包插件（zip 根目录直接是扩展内容，排除 .DS_Store）
-rm -f /tmp/chrome-extension-v2.9.1.zip
-(cd chrome-extension && zip -r /tmp/chrome-extension-v2.9.1.zip . -x "*.DS_Store" -q)
-
-# 5. 创建 Release 并上传插件压缩包
-gh release create v2.9.1 --repo cxcboss/video-publish-extension \
-  --title "v2.9.1: 描述" --notes "更新说明（含升级说明）"
-gh release upload v2.9.1 /tmp/chrome-extension-v2.9.1.zip \
-  --repo cxcboss/video-publish-extension
-
-# 6. 验证发布包（模拟 App 更新逻辑：下载 → 解压 → 检查 manifest）
-gh release download v2.9.1 --repo cxcboss/video-publish-extension \
-  --pattern "chrome-extension-v2.9.1.zip"
-unzip -l chrome-extension-v2.9.1.zip | grep -E "manifest.json|DS_Store"
-# 必须包含 manifest.json，且不得包含 .DS_Store
-
-# 7. 确认 CI 构建成功
-gh run list --repo cxcboss/video-publish-extension --limit 3
 ```
 
-提交消息约定：`vX.Y.Z: 简短描述`（参考历史提交）。
+## 新版本
 
-### 发布自检（v2.9.1 踩坑记录）
+桌面端通过 GitHub 的最新 Release 获取插件。必须先准备 `chrome-extension-vX.Y.Z.zip`，根目录包含 `manifest.json`。旧版启动器读取第一个附件，因此发布 Release 时就要带上插件 ZIP，桌面安装包随后补入。
 
-发布 v2.9.1 时遗漏 manifest 版本号同步，导致 Release zip 内版本为 2.9.0。
-**打包前必须确认**：
+在检查通过的 main 提交上运行。下列命令只推送本次标签，不会推送其他本地标签。
 
 ```bash
-grep '"version"' chrome-extension/manifest.json   # 必须等于本次版本号
+set -e
+version=$(node -p "require('./chrome-extension/manifest.json').version")
+tag="v$version"
+node scripts/check-assets.mjs
+test -z "$(git status --porcelain)"
+mkdir -p dist
+zip="dist/chrome-extension-$tag.zip"
+git archive --format=zip --output="$zip" HEAD:chrome-extension
+unzip -t "$zip"
+test "$(unzip -p "$zip" manifest.json | jq -r .version)" = "$version"
+git tag "$tag"
+git push origin main "refs/tags/$tag"
+gh release create "$tag" "$zip" --verify-tag --title "$tag" --generate-notes
+```
+
+## 桌面安装包
+
+发布 Release 后，`Attach desktop installers` 比对版本和 Windows 资源，执行 Node.js 测试、Chromium 扩展加载、两端更新器测试和原生构建。安装包内置 Node.js 和锁定的生产依赖。Windows 还附带 VC++ 运行库。构建会从挂载的 DMG 和静默安装的 Windows 目录启动服务，运行接口测试。
+
+所有检查通过后，只有上传任务获得 `contents: write` 权限，追加以下两个附件。
+
+| 附件 | 适用平台 |
+|---|---|
+| `video-publisher-vX.Y.Z-windows-x64-setup.exe` | Windows x64，按用户安装 |
+| `video-publisher-vX.Y.Z-mac-universal.dmg` | macOS 13+，Intel 和 Apple 芯片 |
+
+- 普通分支构建、单独运行 `Build Mac App` 或 `Build Windows App` 只会创建保留 7 天的测试产物。单独推送标签不会创建 Release。
+- 如需补发，选择 Actions → Attach desktop installers → Run workflow，选择构建源码所在分支或标签，并填入**已有** Release 标签。两者版本号必须一致。原插件 ZIP 必须已存在，上传脚本不会替换任何已有附件，也不会改动版本说明或标签。
+- 若构建失败，可在 Actions 查看失败步骤并重跑。更新 Node.js 时应同时核对 `scripts/package-runtime.sh` 中的版本和三个官方归档的 SHA-256。
+- 目前使用 macOS 本地签名（ad hoc），没有 Developer ID 公证或 Windows 发布者签名。升级 App 前先停止服务并退出旧版本，插件、发布历史和重发队列存放在用户目录。
+
+```bash
+gh run list --workflow release.yml --limit 3
+gh release view "$tag" --json url,assets --jq '.url, .assets[].name'
 ```
 
 ## 回滚

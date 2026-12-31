@@ -1,0 +1,45 @@
+name: Attach desktop installers
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已有的 Release 标签（须与当前分支的插件版本一致）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  mac:
+    uses: ./.github/workflows/build-mac.yml
+  windows:
+    uses: ./.github/workflows/build-windows.yml
+  upload:
+    needs: [test, mac, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: video-publisher-*
+          merge-multiple: true
+          path: dist
+      - name: Attach missing installers without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: bash scripts/attach-installers.sh "$RELEASE_TAG"
