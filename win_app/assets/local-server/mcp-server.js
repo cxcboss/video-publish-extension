@@ -15,7 +15,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { loadOrCreateAgentToken } = require('./agent');
+const { loadOrCreateAgentToken, resolveDefaultTokenFile } = require('./agent');
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
@@ -44,7 +44,7 @@ function readVersion() {
 const SERVER_VERSION = readVersion();
 const PORT = resolvePort();
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const TOKEN_FILE = process.env.VPE_AGENT_TOKEN_FILE || path.join(__dirname, 'agent_token.json');
+const TOKEN_FILE = resolveDefaultTokenFile(__dirname);
 
 function getAgentToken() {
   if (process.env.VPE_AGENT_TOKEN && process.env.VPE_AGENT_TOKEN.trim().length >= 16) {

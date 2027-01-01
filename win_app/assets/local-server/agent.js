@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
@@ -14,42 +15,91 @@ const WAKE_URL_RE = /^http:\/\/(localhost|127\.0\.0\.1):\d{1,5}\/agent-wake$/;
 const CHROME_EXT_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}$/;
 
 /**
+ * 获取各平台默认的用户级可写应用数据目录（用于只读安装目录/DMG 下的安全落盘）
+ */
+function getDefaultUserDataDir() {
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'AIVideoPublisher');
+  }
+  if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'AIVideoPublisher');
+  }
+  return path.join(os.homedir(), '.config', 'ai-video-publisher');
+}
+
+/**
+ * 解析默认 Agent 密钥文件路径：
+ * 优先使用环境变量 VPE_AGENT_TOKEN_FILE；否则若服务目录不可写（例如只读 DMG 或受保护的安装目录），
+ * 自动回退至用户应用数据目录，保证 server.js 与 mcp-server.js 共享同一份可写密钥。
+ */
+function resolveDefaultTokenFile(serviceDir = __dirname) {
+  if (process.env.VPE_AGENT_TOKEN_FILE) return process.env.VPE_AGENT_TOKEN_FILE;
+  const localCandidate = path.join(serviceDir, 'agent_token.json');
+  try {
+    if (fs.existsSync(localCandidate)) return localCandidate;
+    fs.accessSync(serviceDir, fs.constants.W_OK);
+    return localCandidate;
+  } catch (_) {
+    return path.join(getDefaultUserDataDir(), 'agent_token.json');
+  }
+}
+
+/**
  * 读取或原子排他创建本机专属 Agent 安全钥匙（wx + 0600，防止并发覆盖导致脱节或权限暴露）
  */
 function loadOrCreateAgentToken(tokenFile) {
-  const readExisting = () => {
-    if (!fs.existsSync(tokenFile)) return null;
-    const parsed = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
-    if (typeof parsed?.token === 'string' && parsed.token.length >= 32) {
-      return parsed.token;
+  const tryLoadOrCreate = (targetFile) => {
+    const readExisting = () => {
+      if (!fs.existsSync(targetFile)) return null;
+      const parsed = JSON.parse(fs.readFileSync(targetFile, 'utf8'));
+      if (typeof parsed?.token === 'string' && parsed.token.length >= 32) {
+        return parsed.token;
+      }
+      return null;
+    };
+
+    try {
+      const existing = readExisting();
+      if (existing) return existing;
+    } catch (_) {}
+
+    const token = crypto.randomBytes(32).toString('base64url');
+    const payload = JSON.stringify({ token, createdAt: new Date().toISOString() }, null, 2);
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+
+    try {
+      fs.writeFileSync(targetFile, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      return token;
+    } catch (err) {
+      if (err.code === 'EEXIST') {
+        // 并发进程刚刚创建成功，直接重读以保证两方拿到同一把钥匙
+        try {
+          const raced = readExisting();
+          if (raced) return raced;
+        } catch (_) {}
+        // 文件已存在但内容损坏，采用同目录 0600 临时文件原子替换修复
+        const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmp, targetFile);
+        return token;
+      }
+      throw err;
     }
-    return null;
   };
 
   try {
-    const existing = readExisting();
-    if (existing) return existing;
-  } catch (_) {}
-
-  const token = crypto.randomBytes(32).toString('base64url');
-  const payload = JSON.stringify({ token, createdAt: new Date().toISOString() }, null, 2);
-  fs.mkdirSync(path.dirname(tokenFile), { recursive: true });
-
-  try {
-    fs.writeFileSync(tokenFile, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    return token;
+    return tryLoadOrCreate(tokenFile);
   } catch (err) {
-    if (err.code === 'EEXIST') {
-      // 并发进程刚刚创建成功，直接重读以保证两方拿到同一把钥匙
-      try {
-        const raced = readExisting();
-        if (raced) return raced;
-      } catch (_) {}
-      // 文件已存在但内容损坏，采用同目录 0600 临时文件原子替换修复
-      const tmp = `${tokenFile}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, tokenFile);
-      return token;
+    if (['EROFS', 'EACCES', 'EPERM'].includes(err.code)) {
+      const fallbacks = [
+        path.join(getDefaultUserDataDir(), 'agent_token.json'),
+        path.join(os.tmpdir(), 'vpe-agent-token.json')
+      ].filter(p => p !== tokenFile);
+      for (const fallback of fallbacks) {
+        try {
+          return tryLoadOrCreate(fallback);
+        } catch (_) {}
+      }
     }
     throw new Error(`无法创建 Agent 密钥文件 (${tokenFile}): ${err.message}`);
   }
@@ -235,15 +285,21 @@ function saveLoginQrImage(qrDataUrl, platform, qrDir) {
   const ext = mimeType === 'image/jpeg' ? 'jpg' : (mimeType === 'image/webp' ? 'webp' : 'png');
   const safePlatform = platform === 'douyin' ? 'douyin' : 'weixin';
   let filePath = null;
-  try {
-    fs.mkdirSync(qrDir, { recursive: true });
-    filePath = path.join(qrDir, `login-qr-${safePlatform}.${ext}`);
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, buffer, { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    console.error('保存登录二维码图片失败:', err.message);
-    filePath = null;
+  const candidateDirs = [qrDir, path.join(getDefaultUserDataDir(), 'logs'), os.tmpdir()].filter(Boolean);
+  for (const dir of candidateDirs) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.join(dir, `login-qr-${safePlatform}.${ext}`);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, buffer, { mode: 0o600 });
+      fs.renameSync(tmp, target);
+      filePath = target;
+      break;
+    } catch (err) {
+      if (dir === candidateDirs[candidateDirs.length - 1]) {
+        console.error('保存登录二维码图片失败:', err.message);
+      }
+    }
   }
 
   return { base64, mimeType, filePath };
@@ -263,7 +319,7 @@ function registerAgent(app, {
   extensions,
   getPort,
   loadHistory,
-  tokenFile = process.env.VPE_AGENT_TOKEN_FILE || path.join(__dirname, 'agent_token.json'),
+  tokenFile = resolveDefaultTokenFile(__dirname),
   qrDir = process.env.VPE_LOG_DIR || path.join(path.dirname(tokenFile), 'logs'),
   extensionSessionToken = process.env.VPE_EXTENSION_SESSION || null,
   chromeLauncher = launchDefaultChrome
@@ -656,6 +712,7 @@ function registerAgent(app, {
 
 module.exports = {
   registerAgent,
+  resolveDefaultTokenFile,
   loadOrCreateAgentToken,
   verifyBearerToken,
   buildAgentTasks,

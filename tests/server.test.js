@@ -36,6 +36,7 @@ test.before(async () => {
   videoFile = path.join(tmpDir, '测试视频.mp4');
   fs.writeFileSync(videoFile, Buffer.alloc(100, 7));
 
+  const tokenFile = path.join(tmpDir, 'agent_token.json');
   child = spawn(process.execPath, ['server.js'], {
     cwd: SERVER_DIR,
     env: {
@@ -43,6 +44,8 @@ test.before(async () => {
       PORT: '0',
       VPE_HISTORY_FILE: historyFile,
       VPE_RETRY_FILE: retryFile,
+      VPE_AGENT_TOKEN_FILE: tokenFile,
+      VPE_LOG_DIR: path.join(tmpDir, 'logs'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -409,6 +412,8 @@ test('损坏的 JSON 历史文件启动时自动备份为 .corrupt.bak 并安全
       PORT: '0',
       VPE_HISTORY_FILE: badHistory,
       VPE_RETRY_FILE: goodRetry,
+      VPE_AGENT_TOKEN_FILE: path.join(corruptDir, 'agent_token.json'),
+      VPE_LOG_DIR: path.join(corruptDir, 'logs'),
       VPE_EXTENSION_DIR: fakeExtDir
     },
     stdio: ['ignore', 'pipe', 'pipe']

@@ -376,3 +376,30 @@ test('MCP stdio 桥接服务：兼容 NDJSON 与 Content-Length，支持工具�
   const stopRes = await rpc('tools/call', { name: 'stop_publish', arguments: { jobId } });
   assert.match(stopRes.result.content[0].text, /已发送停止指令/);
 });
+
+test('只读安装目录/DMG 下 resolveDefaultTokenFile 与二维码保存自动回退可写目录', t => {
+  const { resolveDefaultTokenFile, saveLoginQrImage } = require(path.join(SERVER_DIR, 'agent.js'));
+  const prevEnv = process.env.VPE_AGENT_TOKEN_FILE;
+  delete process.env.VPE_AGENT_TOKEN_FILE;
+  const roDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpe-ro-'));
+  let savedQrPath = null;
+  t.after(() => {
+    if (prevEnv !== undefined) process.env.VPE_AGENT_TOKEN_FILE = prevEnv;
+    if (savedQrPath && fs.existsSync(savedQrPath)) fs.rmSync(savedQrPath, { force: true });
+    try { fs.chmodSync(roDir, 0o755); } catch (_) {}
+    fs.rmSync(roDir, { recursive: true, force: true });
+  });
+
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    fs.chmodSync(roDir, 0o555);
+    const resolved = resolveDefaultTokenFile(roDir);
+    assert.notEqual(path.dirname(resolved), roDir, '只读目录不应返回目录内路径');
+    assert.equal(path.basename(resolved), 'agent_token.json');
+
+    const qr = saveLoginQrImage(`data:image/png;base64,${SAMPLE_PNG_BASE64}`, 'weixin', roDir);
+    assert.ok(qr && qr.filePath, '二维码在只读目录应自动回退至可写目录落盘');
+    assert.notEqual(path.dirname(qr.filePath), roDir);
+    savedQrPath = qr.filePath;
+    assert.ok(fs.existsSync(qr.filePath));
+  }
+});
