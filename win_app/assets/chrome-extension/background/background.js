@@ -36,6 +36,7 @@ const STAGE_CLICKED_OR_AFTER = ['submitting', 'clicked', 'verifying', 'done'];
 
 let _doneLock = false;
 let _finishCalled = false;
+let _restoreDone = false;
 let stopping = null;
 
 // 每次开始都创建独立的状态对象，旧任务在异步返回后不得操作新队列。
@@ -220,6 +221,7 @@ async function detachDebugger(tabId) {
 
 chrome.debugger.onEvent.addListener(async (source, method, params) => {
   if (method === 'Fetch.requestPaused') {
+    if (!_restoreDone) await restoreReady;
     // #16: 仅视频号平台启用请求改写，防止抖音请求被注入残留的时间戳
     if (source.tabId === publishState.targetTabId && params.request.url.includes('post_create') && publishState.platform === 'weixin' && publishState.expectedTimestamp) {
       let modifiedBodyBase64 = null;
@@ -419,7 +421,7 @@ chrome.runtime?.onInstalled?.addListener?.(() => ensureAgentBridgePolling());
 
 // ========== 消息处理 ==========
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+function handleRuntimeMessage(message, sender, sendResponse) {
   // 旧页面的阶段和结果可能在用户停止并重新开始后才送达。
   if (sender.tab && sender.tab.id !== publishState.targetTabId &&
       ['publishStage', 'douyinPublishDone', 'weixinPublishDone', 'setExpectedTimestamp', 'agentLoginPrompt', 'agentLoginCompleted'].includes(message.action)) {
@@ -594,6 +596,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
   }
   return true;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // MV3 Service Worker 休眠被消息（如大视频上传 >30s 后的 beginSubmit / weixinPublishDone）唤醒时，
+  // 必须先等待从 chrome.storage.session 恢复 publishState，防止误判 isPublishing=false 拒绝提交或吞掉完成信号！
+  if (!_restoreDone) {
+    restoreReady.then(() => {
+      try {
+        handleRuntimeMessage(message, sender, sendResponse);
+      } catch (e) {
+        console.error(BG_LOG, '恢复后消息处理异常:', e);
+        try { sendResponse({ success: false, error: e?.message || '内部错误' }); } catch (_) {}
+      }
+    });
+    return true;
+  }
+  return handleRuntimeMessage(message, sender, sendResponse);
 });
 
 // ========== 阶段机（重试重构核心） ==========
@@ -1043,6 +1062,7 @@ async function finishAllPublish() {
 // ========== 标签页监听 ==========
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (!_restoreDone) await restoreReady;
   if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
   const needDbg = needsDebugger(publishState);
   if (needDbg && !publishState.debuggerAttached && (changeInfo.status === 'loading' || changeInfo.status === 'complete')) {
@@ -1274,11 +1294,22 @@ async function sendPublishCommand(tabId) {
   const run = publishState;
   if (run.commandSent || !isCurrent(run, tabId) || _doneLock || run.clickedPublish ||
       STAGE_CLICKED_OR_AFTER.includes(run.stage)) return;
+  // 视频号发布页采用 Wujie 微前端（顶层 ShadowDOM + 同源隐藏 JS 沙箱 iframe），
+  // 优先定向发送到主框架 (frameId: 0)，彻底避免 Wujie 隐藏沙箱 iframe 并发抢跑导致误报“未找到上传入口”。
+  const sendToTargetFrame = async (msg) => {
+    if (run.platform === 'weixin') {
+      try {
+        const res = await chrome.tabs.sendMessage(tabId, msg, { frameId: 0 });
+        if (res !== undefined) return res;
+      } catch (_) {}
+    }
+    return chrome.tabs.sendMessage(tabId, msg);
+  };
   let best = null, max = 0;
   for (let i = 0; i < 15; i++) {
     if (!isCurrent(run, tabId)) return;
     try {
-      const r = await chrome.tabs.sendMessage(tabId, { action: 'ping' });
+      const r = await sendToTargetFrame({ action: 'ping' });
       if (r?.ready) { const c = r.elementCount || 0; if (c > max) { max = c; best = r; } if (c > 50) break; }
     } catch (_) {}
     await sleep(1000);
@@ -1293,7 +1324,7 @@ async function sendPublishCommand(tabId) {
   const videoIndexForCommand = publishState.currentIndex;
   const video = publishState.videos[videoIndexForCommand];
   try {
-    const r = await chrome.tabs.sendMessage(tabId, {
+    const r = await sendToTargetFrame({
       action: 'startPublish', videos: [video], settings: publishState.settings,
       videoPath: publishState.videoPath, videoIndex: publishState.currentIndex, totalVideos: publishState.totalVideos
     });
@@ -1423,6 +1454,8 @@ const restoreReady = (async function restorePublishState() {
     console.log(BG_LOG, '已从会话恢复发布状态 (index=', publishState.currentIndex, ', stage=', publishState.stage, ')');
   } catch (e) {
     console.error(BG_LOG, '恢复发布状态失败:', e);
+  } finally {
+    _restoreDone = true;
   }
 })();
 

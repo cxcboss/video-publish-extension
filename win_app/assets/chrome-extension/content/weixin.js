@@ -54,16 +54,50 @@ class WeixinPublisher {
   }
 
   /**
+   * 判断当前 iframe 是否为视频号 Wujie 微前端的同源隐藏 JS 沙箱 iframe
+   * 避坑：Wujie 会创建一个同源隐藏 iframe 执行子应用脚本，所有表单 DOM 都在顶层页面的 <wujie-app> ShadowRoot 中；
+   * 若此隐藏 iframe 响应 startPublish，会在 12s 后抛出“未找到上传入口”并误杀正在上传/填表的主页面！
+   */
+  isIgnoredWujieSandboxFrame() {
+    if (!this.isInIframe) return false;
+    try {
+      const fe = window.frameElement;
+      if (fe) {
+        const name = (fe.getAttribute('name') || '').toLowerCase();
+        const cls = (typeof fe.className === 'string' ? fe.className : '').toLowerCase();
+        const style = window.top?.getComputedStyle?.(fe);
+        const rect = fe.getBoundingClientRect?.();
+        if (name.includes('wujie') || cls.includes('wujie') ||
+            fe.hasAttribute('data-wujie-flag') ||
+            style?.display === 'none' || style?.visibility === 'hidden' ||
+            (rect && rect.width === 0 && rect.height === 0)) {
+          return true;
+        }
+      }
+      if (window.top && window.top !== window && window.top.document?.querySelector?.('wujie-app')) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /**
    * 判断按钮是否处于禁用态
-   * 注意：视频号使用的 WeUI 按钮禁用时仅添加 weui-desktop-btn_disabled 类名，原生 btn.disabled 仍为 false
+   * 注意：视频号使用的 WeUI 按钮禁用时仅添加 weui-desktop-btn_disabled 类名，原生 btn.disabled 仍为 false；
+   * 不可用 /\bdisabled\b/（会把 not-disabled 等连字符无害类名误判为禁用）。
    */
   isButtonDisabled(btn) {
     if (!btn) return true;
-    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
-    const cls = btn.className || '';
-    return cls.includes('weui-desktop-btn_disabled') ||
+    if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return true;
+    const cls = typeof btn.className === 'string' ? btn.className : (btn.getAttribute?.('class') || '');
+    const hasDisabledToken = btn.classList
+      ? btn.classList.contains('disabled')
+      : /(?:^|\s)disabled(?:\s|$)/.test(cls);
+    return hasDisabledToken ||
+           cls.includes('weui-desktop-btn_disabled') ||
            cls.includes('ant-btn-disabled') ||
-           /\bdisabled\b/.test(cls);
+           cls.includes('is-disabled') ||
+           cls.includes('btn-disabled');
   }
 
   /**
@@ -148,6 +182,10 @@ class WeixinPublisher {
 
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.action === 'startPublish') {
+        if (this.isIgnoredWujieSandboxFrame()) {
+          console.log(`${this.logPrefix()} 忽略 Wujie 隐藏沙箱 iframe 中的 startPublish`);
+          return false;
+        }
         this.aborted = false;
         this.clickedPublish = false;
         this.loadSelectorOverrides();
@@ -158,6 +196,7 @@ class WeixinPublisher {
       }
 
       if (message.action === 'ping') {
+        if (this.isIgnoredWujieSandboxFrame()) return false;
         const elementCount = this.getAllElements().length;
         sendResponse({
           ready: true,
@@ -526,9 +565,15 @@ class WeixinPublisher {
   async waitForUploadComplete(maxSeconds) {
     const start = Date.now();
     const maxMs = Math.max(5, maxSeconds) * 1000;
+    let lastKeepAliveAt = start;
     await this.delay(400);
 
     const ready = await this.waitFor(() => {
+      // 大视频/弱网上传超过 20 秒时定期轻量 ping 保活后台 Service Worker
+      if (Date.now() - lastKeepAliveAt >= 20000) {
+        lastKeepAliveAt = Date.now();
+        try { chrome.runtime?.sendMessage?.({ action: 'ping' }).catch?.(() => {}); } catch (_) {}
+      }
       const shadow = this.getWujieShadow();
       return this.isVideoUploadReadyInShadow(shadow);
     }, { timeout: maxMs, interval: 400, label: `视频上传完成(${maxSeconds}s)` });
@@ -1480,11 +1525,12 @@ class WeixinPublisher {
       }
     }
 
-    // 7. 关闭外层日期面板
+    // 7. 关闭外层日期面板并显式失焦输入框，避免光标滞留影响后续点击发表
     if (this.isElementVisible(dateDd)) {
       if (dateIcon) dateIcon.click();
       await this.waitFor(() => !this.isElementVisible(dateDd), { timeout: 1500, interval: 50 });
     }
+    try { dateInput.blur(); } catch (_) {}
 
     // 8. 严格终态验证：外层输入框文本必须精确等于目标时间，且无报错提示
     const verified = await this.waitFor(() => {
@@ -1760,39 +1806,69 @@ class WeixinPublisher {
   }
 
   /**
-   * 查找页面上最优的可见"发表/发布"按钮（不过滤禁用态，供门禁轮询使用）
+   * 收集页面上所有可能包含发布按钮的根节点（优先 wujie shadowRoot，并兜底遍历全部 shadowRoot 与主文档）
+   */
+  collectSearchRoots(shadow) {
+    const roots = new Set();
+    const primary = shadow || this.getWujieShadow();
+    if (primary) roots.add(primary);
+    for (const host of document.querySelectorAll('*')) {
+      if (host.shadowRoot) roots.add(host.shadowRoot);
+    }
+    roots.add(document);
+    return Array.from(roots);
+  }
+
+  /**
+   * 查找页面上最优的可见"发表/发布"按钮（优先返回可用非禁用按钮，防止前置禁用按钮遮死底部真正发表按钮）
    */
   findPublishButton(shadow) {
     const p1Texts = this.overrides?.publishButtonTextsP1 || ['发表', '发布'];
     const p2Texts = this.overrides?.publishButtonTextsP2 || ['立即发表', '立即发布'];
-    const roots = [shadow || this.getWujieShadow(), document].filter(Boolean);
+    const roots = this.collectSearchRoots(shadow);
+    const seen = new Set();
     const publishButtons = [];
 
-    for (const root of roots) {
-      for (const btn of root.querySelectorAll('button')) {
-        if (!this.isElementVisible(btn)) continue;
-        const text = (btn.textContent || '').trim();
-        if (p1Texts.includes(text)) {
-          publishButtons.push({ btn, text, priority: 1 });
-        } else if (p2Texts.includes(text)) {
-          publishButtons.push({ btn, text, priority: 2 });
-        } else if ((text.includes('发表') || text.includes('发布')) && !text.includes('定时')) {
-          publishButtons.push({ btn, text, priority: 3 });
+    const collectFromSelector = (selector, basePenalty) => {
+      for (const root of roots) {
+        for (const btn of root.querySelectorAll(selector)) {
+          if (seen.has(btn) || !this.isElementVisible(btn)) continue;
+          seen.add(btn);
+          const text = (btn.textContent || '').trim();
+          if (!text || text.length > 20) continue;
+          let textPriority = 0;
+          if (p1Texts.includes(text)) textPriority = 1;
+          else if (p2Texts.includes(text)) textPriority = 2;
+          else if ((text.includes('发表') || text.includes('发布')) && !text.includes('定时')) textPriority = 3;
+          else continue;
+
+          const disabled = this.isButtonDisabled(btn) ? 1 : 0;
+          const inFormBtns = btn.closest?.('.form-btns, [class*="btn-wrap"], [class*="footer"], [class*="action"]') ? 0 : 1;
+          publishButtons.push({ btn, text, disabled, textPriority: textPriority + basePenalty, inFormBtns });
         }
       }
+    };
+
+    collectFromSelector('button', 0);
+    if (!publishButtons.some(item => item.disabled === 0)) {
+      collectFromSelector('.weui-desktop-btn, [role="button"]', 10);
     }
 
-    publishButtons.sort((a, b) => a.priority - b.priority);
+    publishButtons.sort((a, b) =>
+      (a.disabled - b.disabled) ||
+      (a.textPriority - b.textPriority) ||
+      (a.inFormBtns - b.inFormBtns)
+    );
     return publishButtons[0]?.btn || null;
   }
 
   async clickPublish(videoName, videoIndex, totalVideos, scheduledFlag = false) {
     console.log(`${this.logPrefix()} 查找并等待发布按钮就绪...`);
-    const shadow = this.getWujieShadow();
 
-    // 弱网与大视频兜底门禁：必须等待发表按钮去除 weui-desktop-btn_disabled 才允许进入提交！
+    // 弱网与大视频兜底门禁：每次轮询动态获取最新 ShadowRoot，必须等待可用发表按钮出现才进入提交！
     const readyBtn = await this.waitFor(() => {
-      const btn = this.findPublishButton(shadow);
+      const curShadow = this.getWujieShadow();
+      const btn = this.findPublishButton(curShadow);
       return btn && !this.isButtonDisabled(btn) ? btn : null;
     }, { timeout: 60000, interval: 400, label: '发表按钮解除禁用' });
 
@@ -1801,6 +1877,11 @@ class WeixinPublisher {
     if (readyBtn) {
       const text = (readyBtn.textContent || '').trim();
       console.log(`${this.logPrefix()} 发表按钮已就绪，点击:`, text);
+      // 点击发表前先释放定时输入框等残留焦点
+      try {
+        this.getWujieShadow()?.activeElement?.blur?.();
+        if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
+      } catch (_) {}
       readyBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
       await this.delay(150);
 
@@ -1809,7 +1890,9 @@ class WeixinPublisher {
         throw new Error('发布按钮暂不可用');
       }
       // 保留 v2.11.0 并发框架提交锁：先向 background 申请提交权，防止多框架重复点击或与超时竞态
-      if (!await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex }) || this.aborted) {
+      const granted = await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex });
+      if (!granted || this.aborted) {
+        console.warn(`${this.logPrefix()} beginSubmit 未获批准 (granted=${granted}, aborted=${this.aborted})，停止本次提交`);
         this.aborted = true;
         return;
       }
@@ -1830,7 +1913,7 @@ class WeixinPublisher {
       return { success: true };
     }
 
-    const existsBtn = this.findPublishButton(shadow);
+    const existsBtn = this.findPublishButton(this.getWujieShadow());
     const errMsg = existsBtn
       ? '发表按钮60秒内仍处于禁用状态（可能视频尚未上传完成或表单校验未通过）'
       : '未找到发布按钮';
@@ -1841,7 +1924,7 @@ class WeixinPublisher {
   }
 
   /**
-   * 发布后验证：轮询检测成功信号（URL 跳转 post/list / 成功提示文本）
+   * 发布后验证：轮询检测成功信号（URL 跳转 post/list / 主文档与 shadowRoot 中的成功提示文本）
    * 60 秒内无明确结果 → unknown（可能已发出，禁止重试）
    */
   async verifyPublishAfterClick(videoIndex, timeoutMs = 60000) {
@@ -1856,16 +1939,14 @@ class WeixinPublisher {
       if (href.includes('/platform/post/list') || href.includes('/platform/post/publish')) {
         return { status: 'success', error: '' };
       }
-      const shadowHosts = document.querySelectorAll('*');
-      for (const host of shadowHosts) {
-        if (host.shadowRoot) {
-          for (const el of host.shadowRoot.querySelectorAll('[class*="toast"], [class*="message"], [class*="notice"], [role="alert"], [class*="dialog"]')) {
-            if (!this.isElementVisible(el)) continue;
-            const t = (el.textContent || '').trim();
-            if (!t || t.length > 300) continue;
-            if (failTexts.some(f => t.includes(f))) return { status: 'failed', error: `页面提示: ${t.substring(0, 100)}` };
-            if (successTexts.some(s => t.includes(s))) return { status: 'success', error: '' };
-          }
+      const roots = this.collectSearchRoots();
+      for (const root of roots) {
+        for (const el of root.querySelectorAll('[class*="toast"], [class*="message"], [class*="notice"], [role="alert"], [class*="dialog"]')) {
+          if (!this.isElementVisible(el)) continue;
+          const t = (el.textContent || '').trim();
+          if (!t || t.length > 300) continue;
+          if (failTexts.some(f => t.includes(f))) return { status: 'failed', error: `页面提示: ${t.substring(0, 100)}` };
+          if (successTexts.some(s => t.includes(s))) return { status: 'success', error: '' };
         }
       }
       await this.delay(2000);
@@ -1899,6 +1980,7 @@ class WeixinPublisher {
         shadow.querySelector('.position-display-wrap')?.click();
         await this.delay(80);
       }
+      try { shadow.activeElement?.blur?.(); } catch (_) {}
     }
 
     const escEvent = new KeyboardEvent('keydown', {

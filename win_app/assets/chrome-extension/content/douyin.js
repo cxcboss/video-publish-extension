@@ -35,12 +35,17 @@ class DouyinPublisher {
    */
   isButtonDisabled(btn) {
     if (!btn) return true;
-    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
-    const cls = String(btn.className || '');
-    return cls.includes('semi-button-disabled') ||
+    if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return true;
+    const cls = typeof btn.className === 'string' ? btn.className : (btn.getAttribute?.('class') || '');
+    const hasDisabledToken = btn.classList
+      ? btn.classList.contains('disabled')
+      : /(?:^|\s)disabled(?:\s|$)/.test(cls);
+    return hasDisabledToken ||
+           cls.includes('semi-button-disabled') ||
            cls.includes('ant-btn-disabled') ||
            cls.includes('weui-desktop-btn_disabled') ||
-           /\bdisabled\b/.test(cls);
+           cls.includes('is-disabled') ||
+           cls.includes('btn-disabled');
   }
 
   /**
@@ -623,11 +628,14 @@ class DouyinPublisher {
     for (const btn of allButtons) {
       if (!this.isElementVisible(btn)) continue;
       const text = (btn.textContent || '').trim();
-      if (p1Texts.includes(text)) publishButtons.push({ btn, priority: 1 });
-      else if (p2Texts.includes(text)) publishButtons.push({ btn, priority: 2 });
-      else if (text.includes('发布') && !text.includes('高清') && !text.includes('定时')) publishButtons.push({ btn, priority: 3 });
+      let priority = 0;
+      if (p1Texts.includes(text)) priority = 1;
+      else if (p2Texts.includes(text)) priority = 2;
+      else if (text.includes('发布') && !text.includes('高清') && !text.includes('定时')) priority = 3;
+      else continue;
+      publishButtons.push({ btn, disabled: this.isButtonDisabled(btn) ? 1 : 0, priority });
     }
-    publishButtons.sort((a, b) => a.priority - b.priority);
+    publishButtons.sort((a, b) => (a.disabled - b.disabled) || (a.priority - b.priority));
     return publishButtons[0]?.btn || null;
   }
 

@@ -5,6 +5,24 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.13.1] - 2027-01-01
+
+> **更新范围**：稳定性热修复（Chrome 插件 + 本地历史页样式 + Mac/Windows 同步打包）。根治视频号大视频/慢网场景下“表单全部填好但停在「点击发布...」不点发表”以及“莫名触发重试 1 次”问题。
+
+### 严重 Bug 修复
+
+1. **修复 MV3 Service Worker 休眠被 `beginSubmit` 唤醒时误拒提交导致卡死在「点击发布...」（根因）**
+   - 当视频上传与填表耗时超过 30 秒，Chrome 回收空闲的 MV3 Service Worker；随后内容脚本发送 `beginSubmit` / `weixinPublishDone` 唤醒 SW 时，`onMessage`、`tabs.onUpdated` 与 `debugger.onEvent` 未等待 `restoreReady` 从 `chrome.storage.session` 恢复状态，导致 `isPublishing` 仍为 `false`、`beginSubmit` 直接返回 `false`，脚本静默中止不点发表且停在「点击发布...」。
+   - 修复：所有发布态消息、标签页监听与调试器事件统一在 `!_restoreDone` 时等待 `restoreReady` 完成后再处理；同时在视频号等待上传超过 20 秒时定期轻量 `ping` 保活。
+2. **修复视频号 Wujie 同源隐藏沙箱 iframe 并发抢跑误杀主页面并触发「重试 1 次」**
+   - 视频号采用 Wujie 微前端（顶层 `<wujie-app>` ShadowDOM + 同源隐藏 JS 沙箱 iframe）。旧版广播 `startPublish` 会同时触发隐藏沙箱 iframe，该 iframe 无上传入口，12 秒超时即上报失败把正常上传/填表的主页面杀掉重试。
+   - 修复：`background.js` 对视频号优先定向发送到顶层主框架 `{ frameId: 0 }`；`content/weixin.js` 新增 `isIgnoredWujieSandboxFrame()` 自动忽略 Wujie 隐藏沙箱 iframe 的 `ping` 与 `startPublish`。
+3. **加固视频号「发表」按钮查找、禁用判断、定时框失焦与结果检测**
+   - 修复 `isButtonDisabled()` 使用 `/\bdisabled\b/` 误匹配 `-disabled` 无害类名的问题；`findPublishButton()` 改为遍历全部 ShadowRoot 且始终优先返回可用（非禁用）按钮，防止前置禁用按钮遮死底部真正发表按钮。
+   - 定时选择关闭面板后显式 `blur()` 失焦输入框，避免焦点残留；`verifyPublishAfterClick()` 同时检测主文档与全部 ShadowRoot 中的成功/失败提示。
+4. **修复历史统计页最近 7 天空数据柱状图被 `.empty` 样式撑大挡住文字**
+   - `local-server/history.css` 将 `.empty` 留白限定为 `.records .empty`，不再误作用于 `.bar.empty`。
+
 ## [2.13.0] - 2027-01-01
 
 > **更新范围**：全量发布（Chrome 插件 + 本地服务/MCP 桥接 + Mac APP + Windows APP）。新增主流 AI 助手一键接入（Claude Desktop / Claude Code / Codex / OpenCode）、跨目录每条视频独立定制、未开浏览器自动拉起默认 Chrome 以及未登录自动快捷登录与二维码回传能力。

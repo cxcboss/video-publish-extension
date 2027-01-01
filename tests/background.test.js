@@ -426,3 +426,61 @@ test('Agent 草稿确认模式保留发布页不关闭，且视频号未登录�
   assert.equal(context.needsDebugger(singleSchedRun), false);
   void tabUpdatedListener;
 });
+
+test('MV3 Service Worker 休眠被 beginSubmit / weixinPublishDone 唤醒时必须等待 restoreReady 恢复后再放行', async () => {
+  const root = path.join(__dirname, '../chrome-extension');
+  const worker = path.join(root, require('../chrome-extension/manifest.json').background.service_worker);
+  let resolveSession;
+  const sessionPromise = new Promise(r => { resolveSession = r; });
+  const listeners = {};
+  const storage = { _vpe_last_queue: { statuses: {} } };
+  const chrome = {
+    alarms: { onAlarm: { addListener() {} }, create() {}, clear() {} },
+    storage: {
+      session: { get: () => sessionPromise, set: async () => {}, remove: async () => {} },
+      local: { get: async key => ({ [key]: storage[key] }), set: async obj => Object.assign(storage, obj) }
+    },
+    tabs: {
+      get: async id => ({ id }),
+      remove: async () => {},
+      update: async () => {},
+      create: async () => ({ id: 201 }),
+      sendMessage: async () => ({}),
+      onUpdated: { addListener: fn => { listeners.tabUpdated = fn; } }
+    },
+    debugger: { onEvent: { addListener() {} }, onDetach: { addListener() {} }, attach: async () => {}, sendCommand: async () => {} },
+    sidePanel: { setPanelBehavior() {} },
+    runtime: { onMessage: { addListener: fn => { listeners.message = fn; } }, sendMessage: async () => {} }
+  };
+  const context = vm.createContext({
+    chrome, crypto: require('node:crypto'), AbortSignal, setTimeout: fn => queueMicrotask(fn), clearTimeout() {},
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    importScripts: file => vm.runInContext(fs.readFileSync(path.resolve(path.dirname(worker), file), 'utf8'), context)
+  });
+  vm.runInContext(fs.readFileSync(worker, 'utf8'), context, { filename: worker });
+
+  // 此时 restoreReady 尚未 resolve（模拟 SW 休眠超过 30 秒被 beginSubmit 瞬间唤醒）
+  const beginPromise = new Promise(resolve => {
+    const keepOpen = listeners.message(
+      { action: 'beginSubmit', videoIndex: 0 },
+      { tab: { id: 88 }, frameId: 0 },
+      resolve
+    );
+    assert.equal(keepOpen, true, 'restoreReady 未完成前应保持异步响应通道');
+  });
+
+  // 延迟返回 session 中持久化的发布状态
+  resolveSession({
+    _vpe_publish_state: {
+      isPublishing: true, currentIndex: 0, videos: [{ name: '01-小游戏-僵尸潮来袭.mp4', platform: 'weixin' }],
+      settings: { autoRetry: true, maxRetries: 1 }, stage: 'filling', platform: 'weixin',
+      clickedPublish: false, targetTabId: 88, publishRecords: [], retryCounts: {}, totalVideos: 1
+    }
+  });
+
+  const granted = await beginPromise;
+  assert.equal(granted, true, '恢复后必须批准 beginSubmit，不可误拒导致卡死在点击发布');
+  const state = vm.runInContext('publishState', context);
+  assert.equal(state.stage, 'submitting');
+  assert.equal(state.submittingFrame, 0);
+});

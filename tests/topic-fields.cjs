@@ -75,11 +75,17 @@ module.exports = async function testTopicFields(context, extension) {
         field.textContent = '';
         await p.publishSingleVideo({ name: '普通.mp4' }, { declareOriginal: false }, '/test', 0, 1);
       }
-      // 真正的按钮查找与点击，在本地空白页面验证授权、拒绝、按钮缺失三种情况。
+      // 真正的按钮查找与点击，在本地空白页面验证授权、拒绝、按钮缺失及前置禁用按钮跳过。
+      const disabledDecoy = document.createElement('button');
+      disabledDecoy.textContent = '发表';
+      disabledDecoy.className = 'weui-desktop-btn weui-desktop-btn_disabled';
       const submit = document.createElement('button');
       submit.textContent = '发布';
+      submit.className = 'weui-desktop-btn btn-not-disabled';
+      document.body.appendChild(disabledDecoy);
       document.body.appendChild(submit);
-      let clicks = 0, grant = false;
+      let clicks = 0, decoyClicks = 0, grant = false;
+      disabledDecoy.addEventListener('click', () => decoyClicks++);
       submit.addEventListener('click', () => clicks++);
       window.chrome.runtime = { sendMessage: async msg => msg.action === 'beginSubmit' && msg.videoIndex === 3 && grant };
       p.verifyPublishAfterClick = () => ({ status: 'success' });
@@ -89,7 +95,9 @@ module.exports = async function testTopicFields(context, extension) {
       p.aborted = false;
       grant = true;
       await click();
+      disabledDecoy.remove();
       submit.remove();
+      if (decoyClicks !== 0) throw Error('误点了前置禁用态发表按钮');
       p.clickedPublish = false;
       if (platform === 'douyin') {
         p.clickPublish = actualClick;

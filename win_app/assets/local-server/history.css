@@ -107,8 +107,7 @@ details:not([open]) summary svg:last-child { transform: rotate(-90deg) }
 .actions { gap: 5px; justify-content: flex-end; min-width: 69px }
 .actions .retry { color: var(--blue) }
 .actions .trash:hover { color: var(--red); background: var(--rose) }
-.empty { color: var(--muted); text-align: center }
-.empty { padding: 46px 16px }
+.records .empty { color: var(--muted); text-align: center; padding: 46px 16px }
 #more-btn { margin: 15px auto; display: flex; padding: 8px 20px; font-size: 14px; color: var(--blue); border-radius: 15px }
 /* 仅关机倒计时占据上半屏，滚动列表和打开预览时仍能直接取消。 */
 #power-panel {
