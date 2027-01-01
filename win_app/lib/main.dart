@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' show Random;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'ai_config.dart';
 import 'extension_install.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -62,6 +63,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
 
   int _serverPort = 3000;
   final TextEditingController _portController = TextEditingController(text: '3000');
+  Map<AIToolKind, bool> _aiConnected = {};
 
   String? _cachedETag;
   Map<String, dynamic>? _cachedReleaseJson;
@@ -73,6 +75,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
   String get _bundledNode => p.join(_exeDir, 'node.exe');
   bool get _hasRuntime => File(_bundledNode).existsSync();
   String get _dataDir => p.join(_appDir, 'local-server');
+  File get _agentTokenFile => File(p.join(_dataDir, 'agent_token.json'));
   String get _logDir => p.join(_appDir, 'logs');
   File get _logFile => File(p.join(_logDir, 'server.log'));
   File get _configFile => File(p.join(_appDir, 'config.json'));
@@ -175,7 +178,19 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     setState(() { _serverPort = parsed; });
     await _saveConfig();
-    _showToast('端口已保存为 $parsed，请同步修改插件侧边栏端口');
+    var syncedCount = 0;
+    try {
+      final spec = await _buildMCPSpec();
+      for (final tool in AIToolKind.values) {
+        if (AIConfigManager.isConfigured(tool)) {
+          await AIConfigManager.connect(tool, spec);
+          syncedCount++;
+        }
+      }
+      if (mounted) setState(() { _refreshAITools(); });
+    } catch (_) {}
+    final suffix = syncedCount > 0 ? '（已自动同步 $syncedCount 个 AI 工具，请重启对应 AI 软件）' : '，请同步修改插件侧边栏端口';
+    _showToast('端口已保存为 $parsed$suffix');
     await _checkStatus();
   }
 
@@ -266,7 +281,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
     }
     // 保留直接 flutter build 时通过系统 Node 和 npm 启动的方式。
     if (!_hasRuntime) {
-      for (final name in ['server.js', 'package.json', 'desktop.js', 'history.html', 'history.css', 'history.js', 'insights.js']) {
+      for (final name in ['server.js', 'agent.js', 'mcp-server.js', 'package.json', 'desktop.js', 'history.html', 'history.css', 'history.js', 'insights.js']) {
         final target = File(p.join(serverDir, name));
         if (!await target.exists()) await File(p.join(_assets, 'local-server', name)).copy(target.path);
       }
@@ -289,7 +304,67 @@ class _HomePageState extends State<HomePage> with WindowListener {
     extInstalled = File(p.join(extDest, 'manifest.json')).existsSync();
     extVersion = extInstalled ? _readManifestVersion(extDest) : '';
     bundledVersion = _readManifestVersion(p.join(_assets, 'chrome-extension'));
+    _refreshAITools();
     if (mounted) setState(() {});
+  }
+
+  void _refreshAITools() {
+    _aiConnected = {
+      for (final tool in AIToolKind.values) tool: AIConfigManager.isConfigured(tool),
+    };
+  }
+
+  Future<MCPConnectionSpec> _buildMCPSpec() async {
+    final nodePath = _findNode();
+    if (nodePath.isEmpty) throw Exception('未找到 Node.js 运行环境');
+    final mcpScript = p.join(serverDir, 'mcp-server.js');
+    if (!File(mcpScript).existsSync()) throw Exception('未找到桥接脚本 mcp-server.js');
+    await Directory(_dataDir).create(recursive: true);
+    await Directory(_logDir).create(recursive: true);
+    await AIConfigManager.ensureAgentTokenFile(_agentTokenFile);
+    return MCPConnectionSpec(
+      nodePath: nodePath,
+      mcpScriptPath: mcpScript,
+      env: {
+        'PORT': '$_serverPort',
+        'VPE_AGENT_TOKEN_FILE': _agentTokenFile.path,
+        'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
+        'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
+        'VPE_EXTENSION_DIR': extDest,
+        'VPE_LOG_DIR': _logDir,
+      },
+    );
+  }
+
+  Future<void> _connectAITool(AIToolKind tool) async {
+    try {
+      final spec = await _buildMCPSpec();
+      await AIConfigManager.connect(tool, spec);
+      if (mounted) setState(() { _refreshAITools(); });
+      _showToast('✓ 已接入 ${tool.displayName}，重启该软件后直接对话即可发布视频');
+    } catch (e) {
+      _showToast('✗ 接入失败: $e');
+    }
+  }
+
+  Future<void> _disconnectAITool(AIToolKind tool) async {
+    try {
+      await AIConfigManager.disconnect(tool);
+      if (mounted) setState(() { _refreshAITools(); });
+      _showToast('已断开 ${tool.displayName}');
+    } catch (e) {
+      _showToast('✗ 断开失败: $e');
+    }
+  }
+
+  Future<void> _copyGenericMCP() async {
+    try {
+      final spec = await _buildMCPSpec();
+      await Clipboard.setData(ClipboardData(text: AIConfigManager.genericJsonSnippet(spec)));
+      _showToast('已复制通用 MCP 配置，可粘贴到 Cursor 等工具');
+    } catch (e) {
+      _showToast('✗ 生成配置失败: $e');
+    }
   }
 
   Future<void> _checkStatus() async {
@@ -404,12 +479,16 @@ class _HomePageState extends State<HomePage> with WindowListener {
     try {
       _desktopSession = null;
       await _writeSession();
+      await Directory(_dataDir).create(recursive: true);
+      await AIConfigManager.ensureAgentTokenFile(_agentTokenFile);
       final env = <String, String>{
         'PORT': '$port',
         'VPE_EXTENSION_DIR': extDest,
+        'VPE_LOG_DIR': _logDir,
+        'VPE_AGENT_TOKEN_FILE': _agentTokenFile.path,
+        'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
+        'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
         if (_hasRuntime && _desktopSession != null) 'VPE_WINDOWS_SESSION': _desktopSession!,
-        if (_hasRuntime) 'VPE_HISTORY_FILE': p.join(_dataDir, 'publish_history.json'),
-        if (_hasRuntime) 'VPE_RETRY_FILE': p.join(_dataDir, 'retry_queue.json'),
       };
       final sink = await _openLogSink(port);
       _isStoppingServer = false;
@@ -814,6 +893,33 @@ $owner.Dispose()
                 ])),
 
                 _card(child: _buildUpdateSection()),
+
+                _card(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Row(children: [
+                    const Text('AI 助手一键接入', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    const Spacer(),
+                    TextButton(onPressed: _copyGenericMCP, child: const Text('复制通用配置', style: TextStyle(fontSize: 11))),
+                  ]),
+                  const Text('接入后重启对应 AI 软件即可对话发视频（支持自动开浏览器与扫码登录）。',
+                      style: TextStyle(fontSize: 11, color: Colors.grey)),
+                  const SizedBox(height: 8),
+                  for (final tool in AIToolKind.values)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(children: [
+                        Icon(Icons.circle, size: 8, color: (_aiConnected[tool] ?? false) ? Colors.green : Colors.grey),
+                        const SizedBox(width: 8),
+                        Text(tool.displayName, style: const TextStyle(fontSize: 12)),
+                        const Spacer(),
+                        if (_aiConnected[tool] ?? false) ...[
+                          OutlinedButton(onPressed: () => _connectAITool(tool), child: const Text('同步', style: TextStyle(fontSize: 11))),
+                          const SizedBox(width: 6),
+                          TextButton(onPressed: () => _disconnectAITool(tool), child: const Text('断开', style: TextStyle(fontSize: 11, color: Colors.grey))),
+                        ] else
+                          FilledButton(onPressed: () => _connectAITool(tool), child: const Text('一键接入', style: TextStyle(fontSize: 11))),
+                      ]),
+                    ),
+                ])),
 
                 _card(child: Row(children: [
                   const Icon(Icons.settings, size: 14, color: Colors.grey),

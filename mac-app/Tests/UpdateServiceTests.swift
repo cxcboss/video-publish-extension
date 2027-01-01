@@ -84,4 +84,70 @@ final class UpdateServiceTests: XCTestCase {
         XCTAssertThrowsError(try UpdateService.installFromLocalZip(zipFile: badZip, destDir: dest.path))
         XCTAssertTrue(fm.fileExists(atPath: dest.appendingPathComponent("manifest.json").path))
     }
+
+    func testAIConfigConnectAndDisconnectAllTools() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let tokenURL = root.appendingPathComponent("agent_token.json")
+        let token1 = try AIConfigManager.ensureAgentTokenFile(at: tokenURL)
+        let token2 = try AIConfigManager.ensureAgentTokenFile(at: tokenURL)
+        XCTAssertEqual(token1, token2)
+        XCTAssertGreaterThanOrEqual(token1.count, 32)
+
+        let spec = MCPConnectionSpec(
+            nodePath: "/usr/local/bin/node",
+            mcpScriptPath: "/Applications/AI视频发布助手.app/Contents/Resources/local-server/mcp-server.js",
+            env: ["PORT": "3000", "VPE_AGENT_TOKEN_FILE": tokenURL.path]
+        )
+
+        // 1. Claude Desktop（保留原有其他 MCP）
+        let claudeFile = root.appendingPathComponent("claude_desktop_config.json")
+        try Data("{\"mcpServers\":{\"other\":{\"command\":\"echo\"}}}".utf8).write(to: claudeFile)
+        XCTAssertFalse(AIConfigManager.isConfigured(.claudeDesktop, configURL: claudeFile))
+        try AIConfigManager.connect(.claudeDesktop, spec: spec, configURL: claudeFile)
+        XCTAssertTrue(AIConfigManager.isConfigured(.claudeDesktop, configURL: claudeFile))
+        let claudeObj = try JSONSerialization.jsonObject(with: Data(contentsOf: claudeFile)) as? [String: Any]
+        let claudeServers = claudeObj?["mcpServers"] as? [String: Any]
+        XCTAssertNotNil(claudeServers?["other"])
+        XCTAssertNotNil(claudeServers?["video-publisher"])
+        try AIConfigManager.disconnect(.claudeDesktop, configURL: claudeFile)
+        XCTAssertFalse(AIConfigManager.isConfigured(.claudeDesktop, configURL: claudeFile))
+
+        // 2. OpenCode
+        let openCodeFile = root.appendingPathComponent("opencode.json")
+        try AIConfigManager.connect(.openCode, spec: spec, configURL: openCodeFile)
+        XCTAssertTrue(AIConfigManager.isConfigured(.openCode, configURL: openCodeFile))
+        try AIConfigManager.disconnect(.openCode, configURL: openCodeFile)
+        XCTAssertFalse(AIConfigManager.isConfigured(.openCode, configURL: openCodeFile))
+
+        // 3. Codex TOML（含带行尾注释节头、保留用户后续全部配置、幂等更新 + 干净删除）
+        let codexFile = root.appendingPathComponent("config.toml")
+        let initialToml = """
+        model = "gpt-5"
+
+        [mcp_servers.video-publisher] # 手工旧配置注释
+        command = "old"
+
+        [mcp_servers.other] # 保留这项带注释的节
+        command = "npx"
+        """
+        try Data(initialToml.utf8).write(to: codexFile)
+        try AIConfigManager.connect(.codex, spec: spec, configURL: codexFile)
+        XCTAssertTrue(AIConfigManager.isConfigured(.codex, configURL: codexFile))
+        let tomlContent = try String(contentsOf: codexFile, encoding: .utf8)
+        XCTAssertTrue(tomlContent.contains("model = \"gpt-5\""))
+        XCTAssertTrue(tomlContent.contains("[mcp_servers.other] # 保留这项带注释的节"))
+        XCTAssertTrue(tomlContent.contains("command = \"npx\""))
+        XCTAssertFalse(tomlContent.contains("command = \"old\""))
+        XCTAssertTrue(tomlContent.contains("[mcp_servers.video-publisher]"))
+        try AIConfigManager.disconnect(.codex, configURL: codexFile)
+        XCTAssertFalse(AIConfigManager.isConfigured(.codex, configURL: codexFile))
+        let afterDisconnect = try String(contentsOf: codexFile, encoding: .utf8)
+        XCTAssertTrue(afterDisconnect.contains("model = \"gpt-5\""))
+        XCTAssertTrue(afterDisconnect.contains("command = \"npx\""))
+        XCTAssertFalse(afterDisconnect.contains("video-publisher"))
+    }
 }

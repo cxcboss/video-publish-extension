@@ -42,9 +42,13 @@ jobs:
           node --check chrome-extension/background/background.js
           node --check chrome-extension/content/douyin.js
           node --check chrome-extension/content/weixin.js
+          node --check chrome-extension/content/weixin-login.js
+          node --check chrome-extension/content/wake.js
           node --check chrome-extension/popup/popup.js
           node --check chrome-extension/shared/pure.js
           node --check local-server/server.js
+          node --check local-server/agent.js
+          node --check local-server/mcp-server.js
 
       - name: Verify synced assets and versions
         run: node scripts/check-assets.mjs

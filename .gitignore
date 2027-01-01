@@ -12,6 +12,8 @@ target/
 # 运行时数据（含本地文件路径，不应入库）
 local-server/publish_history.json
 local-server/retry_queue.json
+local-server/agent_token.json
+local-server/login-qr-*.png
 **/desktop-session.json
 
 # 本地工具目录

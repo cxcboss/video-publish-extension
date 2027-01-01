@@ -21,8 +21,10 @@ struct ContentView: View {
     @State private var portInput = "3000"
     @State private var showDowngradeConfirm = false
     @State private var updatedReloadVersion: String?
+    @State private var aiConnected: [AIToolKind: Bool] = [:]
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 12) {
             // 标题
             HStack {
@@ -179,7 +181,41 @@ struct ContentView: View {
                 }
             }
 
-            Spacer()
+            // AI 助手一键接入
+            Card {
+                HStack {
+                    Text("AI 助手一键接入").font(.caption).bold()
+                    Spacer()
+                    Button("复制通用配置") { copyGenericMCPAction() }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                }
+                Text("一键接入 Claude 桌面版、Claude Code、Codex、OpenCode，重启软件即可直接发视频（支持自动开浏览器与快捷/扫码登录）。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                ForEach(AIToolKind.allCases) { tool in
+                    let connected = aiConnected[tool] ?? false
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(connected ? .green : .gray.opacity(0.5))
+                            .frame(width: 6, height: 6)
+                        Text(tool.displayName).font(.caption)
+                        Spacer()
+                        if connected {
+                            Button("同步") { connectAIToolAction(tool) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            Button("断开") { disconnectAIToolAction(tool) }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("一键接入") { connectAIToolAction(tool) }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
 
             // 本地服务端口配置（仅停服后可修改，防止与运行中进程端口脱节）
             HStack(spacing: 6) {
@@ -199,14 +235,18 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 400, idealWidth: 430, minHeight: 520, idealHeight: 620)
+        }
+        .frame(minWidth: 420, idealWidth: 450, minHeight: 560, idealHeight: 680)
         .overlay(alignment: .bottom) {
             if let msg = toast {
                 Text(msg).font(.caption2).padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.ultraThinMaterial).cornerRadius(8)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .onAppear {
-                        Task { try? await Task.sleep(nanoseconds: 3_000_000_000); withAnimation { toast = nil } }
+                        Task {
+                            try? await Task.sleep(nanoseconds: 3_000_000_000)
+                            if toast == msg { withAnimation { toast = nil } }
+                        }
                     }
             }
         }
@@ -256,6 +296,48 @@ struct ContentView: View {
         extInstalled = FileManager.default.fileExists(atPath: server.extensionDest + "/manifest.json")
         extVersion = server.getInstalledVersion() ?? ""
         bundledVersion = server.getBundledVersion() ?? ""
+        refreshAITools()
+    }
+
+    func refreshAITools() {
+        var next: [AIToolKind: Bool] = [:]
+        for tool in AIToolKind.allCases {
+            next[tool] = AIConfigManager.isConfigured(tool)
+        }
+        aiConnected = next
+    }
+
+    func connectAIToolAction(_ tool: AIToolKind) {
+        do {
+            let spec = try server.buildMCPSpec()
+            try AIConfigManager.connect(tool, spec: spec)
+            refreshAITools()
+            showToast("✓ 已接入 \(tool.displayName)，重启该软件后直接对话即可发布视频")
+        } catch {
+            showToast("接入失败：\(error.localizedDescription)")
+        }
+    }
+
+    func disconnectAIToolAction(_ tool: AIToolKind) {
+        do {
+            try AIConfigManager.disconnect(tool)
+            refreshAITools()
+            showToast("已断开 \(tool.displayName)")
+        } catch {
+            showToast("断开失败：\(error.localizedDescription)")
+        }
+    }
+
+    func copyGenericMCPAction() {
+        do {
+            let spec = try server.buildMCPSpec()
+            let snippet = AIConfigManager.genericJsonSnippet(spec: spec)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(snippet, forType: .string)
+            showToast("已复制通用 MCP 配置，可粘贴到 Cursor 等工具")
+        } catch {
+            showToast("生成配置失败：\(error.localizedDescription)")
+        }
     }
 
     func applyPortAction() {
@@ -267,7 +349,18 @@ struct ContentView: View {
         switch server.updatePort(parsed) {
         case .success(let saved):
             portInput = String(saved)
-            showToast("端口已保存为 \(saved)，请同步修改插件侧边栏端口")
+            // 若已有已接入的 AI 工具，自动把新端口同步写回其配置，避免端口脱节
+            var syncedCount = 0
+            if let spec = try? server.buildMCPSpec() {
+                for tool in AIToolKind.allCases where AIConfigManager.isConfigured(tool) {
+                    if (try? AIConfigManager.connect(tool, spec: spec)) != nil {
+                        syncedCount += 1
+                    }
+                }
+            }
+            refreshAITools()
+            let suffix = syncedCount > 0 ? "（已自动同步 \(syncedCount) 个 AI 工具，请重启对应 AI 软件）" : "，请同步修改插件侧边栏端口"
+            showToast("端口已保存为 \(saved)\(suffix)")
         case .failure(let msg):
             portInput = String(server.port)
             showToast(msg)

@@ -51,7 +51,16 @@ async function main() {
     assert.equal(await page.locator('#custom-topics').isVisible(), false);
     assert.equal(await page.locator('#ai-config-wrap, #ai-key, #auto-generate').count(), 0);
     assert.deepEqual(await page.evaluate(() => chrome.runtime.getManifest().host_permissions),
-      ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'http://localhost/*', 'http://127.0.0.1/*']);
+      ['https://creator.douyin.com/*', 'https://channels.weixin.qq.com/*', 'https://open.weixin.qq.com/*', 'http://localhost/*', 'http://127.0.0.1/*']);
+    // 验证 /agent-wake 唤醒页在真实 Chromium 随机端口下自动触发 wake.js 唤醒扩展并秒关
+    const wakePage = await context.newPage();
+    const wakeClosed = new Promise(resolve => wakePage.once('close', () => resolve(true)));
+    await wakePage.goto(base + '/agent-wake', { waitUntil: 'commit' }).catch(() => {});
+    const closedInTime = await Promise.race([
+      wakeClosed,
+      new Promise(resolve => setTimeout(() => resolve(false), 5000))
+    ]);
+    assert.equal(closedInTime, true, '/agent-wake 应被扩展 wake.js 触发唤醒并自动关闭');
     // 默认磁盘版本与运行版本一致，未重载提醒横幅应隐藏；当磁盘版本更高时横幅展示
     assert.equal(await page.isVisible('#reload-banner'), false);
     await page.route('**/health', async route => {

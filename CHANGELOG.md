@@ -5,6 +5,33 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.13.0] - 2027-01-01
+
+> **更新范围**：全量发布（Chrome 插件 + 本地服务/MCP 桥接 + Mac APP + Windows APP）。新增主流 AI 助手一键接入（Claude Desktop / Claude Code / Codex / OpenCode）、跨目录每条视频独立定制、未开浏览器自动拉起默认 Chrome 以及未登录自动快捷登录与二维码回传能力。
+
+### 新增核心功能
+
+1. **AI Agent / MCP 一键接入（零依赖标准 MCP 协议）**
+   - 新增 `local-server/mcp-server.js`（零外部依赖，同时兼容 NDJSON 与 `Content-Length` 帧格式，自动拉起未运行的本地服务）与 `local-server/agent.js`（任务收件箱、安全密钥鉴权与状态管理）。
+   - 向 AI 暴露 6 个工具：`check_publisher_status`、`publish_videos`、`get_publish_status`、`request_login_qrcode`、`stop_publish`、`list_publish_history`。
+   - **Mac & Windows 桌面助手新增「AI 助手一键接入」卡片**：一键配置/同步/断开 **Claude 桌面版**、**Claude Code**、**Codex**、**OpenCode**，并提供「复制通用配置」；写入前自动保留初始备份 `.vpe-initial.bak` 与最新备份，仅增删 `video-publisher` 项，不破坏用户原有 JSON/TOML 配置；修改端口时自动重同步已接入 AI 工具。
+2. **跨任意目录 & 单条视频完全独立定制**
+   - 打破旧版“单文件夹 + 整批共用配置”限制：AI 单次可混合提交电脑任意文件夹的视频，每条视频独立配置目标平台（抖音/视频号/双发）、**作品标题/短标题**、正文文案、话题标签、活动/星图任务（支持分平台指定或明确不参加）、是否声明原创、独立定时时间或立即发布。
+   - 新增「草稿待确认」模式（`autoPublish: false`）：上传并填完全部表单后保留发布页不自动点击发表，方便人工核对后手动提交；本地完工页新增「待确认草稿」状态展示。
+3. **自动启动默认 Chrome 并秒级唤醒扩展接单**
+   - 当 AI 下发任务且 Chrome 未启动或扩展 Service Worker 处于休眠态时，本地服务自动唤起用户默认 Chrome 打开极简 `/agent-wake` 唤醒页，由 `content/wake.js` 在 1 秒内叫醒扩展认领任务并在安全确认剩余标签页后自动关闭唤醒页（冷启动 Chrome 仅单标签页时不误关退出浏览器）。
+4. **未登录自动处理：微信视频号快捷登录优先 + 扫码保底，抖音高清扫码**
+   - 新增 `chrome-extension/content/weixin-login.js`（注入 `https://open.weixin.qq.com/connect/qrconnect*` iframe）并增加 `https://open.weixin.qq.com/*` 权限：
+     - 检测到视频号未登录且本机 Mac 微信已启动时，自动点击「微信快捷登录」并通知 AI 提醒用户在电脑微信确认；
+     - 若 20 秒内未确认、本机未开微信、或 AI 调用 `request_login_qrcode`，自动点击「使用其他头像、昵称或账号」切换扫码视图，提取二维码并直接通过 MCP 原生 `image` 内容块 + 本地临时 PNG 文件返回给 AI；二维码过期时自动点击刷新并推送新图；
+   - 抖音未登录时自动识别登录页并直接回传 `512×512` 高清扫码二维码图片，自动监控 60 秒换新与 SPA 登录后无缝继续上传发布；
+   - 登录确认或任务结束后自动删除临时二维码图片，登录等待超时（5 分钟）直接清晰报错终止、绝不循环重开登录页。
+
+### 安全与稳定性保障
+- 本机专属 `agent_token.json` 采用排他原子创建与 `0600` 权限，仅由本机进程通过 `Authorization: Bearer` 恒定时间比对认证；第三方 AI 配置文件仅存路径不落明文密钥；`/health` 不泄露任何密钥。
+- `/api/agent/extension/*` 强制校验合法 `chrome-extension://[a-p]{32}` Origin + `application/json` 并锁定首个活跃扩展来源，防止同浏览器其他扩展抢单或注入伪造二维码。
+- 同步加固打包脚本 `scripts/package-runtime.sh`、`scripts/package-mac.sh` 与 `scripts/package-windows.ps1`，在双端安装包成品中同时验证 `server.test.js` 与 `agent.test.js`。
+
 ## [2.12.0] - 2027-01-01
 
 > **更新范围**：全量发布（Chrome 插件 + 本地服务 + Mac APP + Windows APP），建议桌面端用户下载新版安装包升级以获得日志排障、端口同步、版本刷新提醒、防降级保护、离线 ZIP 更新及 Windows 持久化静默自启等能力。

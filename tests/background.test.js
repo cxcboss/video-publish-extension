@@ -336,14 +336,19 @@ test('队列预排程严格递增且单条重试时间不变；抖音绝不挂�
   const afterRetry = (await getTime(0)).scheduledTime;
   assert.equal(afterRetry, firstCall);
 
-  // 4. 切换到视频号且定时发布时才会附加 debugger；未勾定时发布时首条也不附加，仅第2条起附加
+  // 4. 切换到视频号且定时发布（整批或单条）时才会附加 debugger；未定时且首条不附加，仅第2条起自动定时顺延时附加
   state.platform = 'weixin';
   assert.equal(context.needsDebugger(state), true);
   state.settings.scheduledPublish = false;
-  state.currentIndex = 3; // 视频号第 0 条（platformIndex = 0）
+  state.currentIndex = 3; // 视频号第 0 条（保留了单条 scheduledTime，应仍附加 debugger）
+  assert.equal(context.needsDebugger(state), true);
+  state.videos[3].scheduledTime = null; // 显式不定时时，首条不附加
   assert.equal(context.needsDebugger(state), false);
   state.currentIndex = 4; // 视频号第 1 条（platformIndex = 1）
+  state.videos[4].scheduledTime = undefined; // 未显式禁止时，多视频第 2 条起自动定时，需附加
   assert.equal(context.needsDebugger(state), true);
+  state.videos[4].scheduledTime = null; // 显式强制立即发布时无需附加
+  assert.equal(context.needsDebugger(state), false);
   state.platform = 'douyin';
   assert.equal(context.needsDebugger(state), false);
 
@@ -353,4 +358,71 @@ test('队列预排程严格递增且单条重试时间不变；抖音绝不挂�
   const expectedSecondTime = state.videos[1].scheduledTime;
   await context.handlePublishCompleted({ videoIndex: 1, status: 'success', scheduled: true });
   assert.equal(state.publishRecords.at(-1).scheduledTime, expectedSecondTime);
+});
+
+test('Agent 草稿确认模式保留发布页不关闭，且视频号未登录可进入等待登录并恢复发布', async () => {
+  const { context, removed, listeners } = await startWorker();
+  const stateUpdates = [];
+  let tabUpdatedListener = null;
+  const updatedUrls = [];
+  context.chrome.tabs.onUpdated = { addListener: fn => { tabUpdatedListener = fn; } };
+  context.chrome.tabs.update = async (id, data) => { if (data.url) updatedUrls.push([id, data.url]); };
+  context.fetch = async (url, options) => {
+    stateUpdates.push([url, JSON.parse(options.body)]);
+    return { ok: true, json: async () => ({}) };
+  };
+
+  // 1. 草稿模式（draft_ready）保留标签页不关闭
+  await context.handleStartPublishFlow({
+    videos: [{ name: 'draft.mp4', platform: 'weixin', autoPublish: false }],
+    settings: { preferQuickLogin: true },
+    videoPath: '/tmp',
+    platform: 'weixin',
+    agentJobId: 'job-draft-1'
+  });
+  const state = vm.runInContext('publishState', context);
+  assert.equal(state.agentJobId, 'job-draft-1');
+  const openTabId = state.targetTabId;
+  await context.handlePublishCompleted({ videoIndex: 0, status: 'draft_ready' });
+  assert.ok(!removed.includes(openTabId), '草稿确认模式不应关闭发布标签页');
+  assert.equal(state.publishRecords[0].status, 'draft_ready');
+
+  // 2. agentLoginPrompt 进入 waiting_login 并转发二维码给本地服务
+  await context.handleStartPublishFlow({
+    videos: [{ name: 'a.mp4', platform: 'weixin' }],
+    settings: { preferQuickLogin: true },
+    videoPath: '/tmp',
+    platform: 'weixin',
+    agentJobId: 'job-login-2'
+  });
+  const state2 = vm.runInContext('publishState', context);
+  await new Promise(resolve => listeners.message(
+    { action: 'agentLoginPrompt', platform: 'weixin', mode: 'quick_login', nickname: '测试号', message: '请确认' },
+    { tab: { id: state2.targetTabId } },
+    resolve
+  ));
+  assert.equal(state2.waitingLogin, true);
+  assert.equal(state2.stage, 'waiting_login');
+  assert.ok(stateUpdates.some(([u, b]) => u.includes('/api/agent/extension/login-prompt') && b.mode === 'quick_login'));
+  assert.equal(updatedUrls.length, 0);
+
+  // 3. waiting_login 超时不自动重试、不新开标签页，直接中止并上报 failed
+  const beforeCreated = stateUpdates.length;
+  await context.handlePublishTimeout();
+  assert.equal(state2.isPublishing, false);
+  assert.equal(state2.waitingLogin, false);
+  assert.ok(stateUpdates.slice(beforeCreated).some(([u, b]) => u.includes('/api/agent/extension/update') && b.status === 'failed'));
+
+  // 4. 单条视频号定时需要挂载 debugger，而显式 scheduledTime: null 的立即发布任务不挂载
+  const singleSchedRun = {
+    platform: 'weixin', currentIndex: 0, settings: { scheduledPublish: false },
+    videos: [
+      { name: '1.mp4', platform: 'weixin', platformIndex: 0, platformTotal: 2, scheduledTime: '2027-07-01 10:00' },
+      { name: '2.mp4', platform: 'weixin', platformIndex: 1, platformTotal: 2, scheduledTime: null }
+    ]
+  };
+  assert.equal(context.needsDebugger(singleSchedRun), true);
+  singleSchedRun.currentIndex = 1;
+  assert.equal(context.needsDebugger(singleSchedRun), false);
+  void tabUpdatedListener;
 });

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:video_publisher_app/ai_config.dart';
 import 'package:video_publisher_app/extension_install.dart';
 
 void main() {
@@ -64,5 +65,59 @@ void main() {
     await installExtension(source, dest, version: version);
     expect(marker.existsSync(), isFalse);
     expect(File(p.join(dest.path, 'shared', 'pure.js')).existsSync(), isTrue);
+  });
+
+  test('AI 助手一键接入支持 Claude/OpenCode/Codex 保留原配置并干净断开', () async {
+    final root = await Directory.systemTemp.createTemp('vpe-ai-');
+    addTearDown(() => root.delete(recursive: true));
+
+    final tokenFile = File(p.join(root.path, 'agent_token.json'));
+    final t1 = await AIConfigManager.ensureAgentTokenFile(tokenFile);
+    final t2 = await AIConfigManager.ensureAgentTokenFile(tokenFile);
+    expect(t1, t2);
+    expect(t1.length, greaterThanOrEqualTo(32));
+
+    final spec = MCPConnectionSpec(
+      nodePath: r'C:\Program Files\VideoPublisher\node.exe',
+      mcpScriptPath: r'C:\Program Files\VideoPublisher\local-server\mcp-server.js',
+      env: {'PORT': '3000', 'VPE_AGENT_TOKEN_FILE': tokenFile.path},
+    );
+
+    final claudeFile = File(p.join(root.path, 'claude_desktop_config.json'));
+    await claudeFile.writeAsString('{"mcpServers":{"other":{"command":"echo"}}}');
+    expect(AIConfigManager.isConfigured(AIToolKind.claudeDesktop, configFile: claudeFile), isFalse);
+    await AIConfigManager.connect(AIToolKind.claudeDesktop, spec, configFile: claudeFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.claudeDesktop, configFile: claudeFile), isTrue);
+    expect(await claudeFile.readAsString(), contains('"other"'));
+    await AIConfigManager.disconnect(AIToolKind.claudeDesktop, configFile: claudeFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.claudeDesktop, configFile: claudeFile), isFalse);
+
+    final openCodeFile = File(p.join(root.path, 'opencode.json'));
+    await AIConfigManager.connect(AIToolKind.openCode, spec, configFile: openCodeFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.openCode, configFile: openCodeFile), isTrue);
+    await AIConfigManager.disconnect(AIToolKind.openCode, configFile: openCodeFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.openCode, configFile: openCodeFile), isFalse);
+
+    final codexFile = File(p.join(root.path, 'config.toml'));
+    await codexFile.writeAsString(
+      'model = "gpt-5"\n\n'
+      '[mcp_servers.video-publisher] # 旧配置\n'
+      'command = "old"\n\n'
+      '[mcp_servers.other] # 保留带注释的其他节\n'
+      'command = "npx"\n',
+    );
+    await AIConfigManager.connect(AIToolKind.codex, spec, configFile: codexFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.codex, configFile: codexFile), isTrue);
+    final tomlText = await codexFile.readAsString();
+    expect(tomlText, contains('model = "gpt-5"'));
+    expect(tomlText, contains('[mcp_servers.other] # 保留带注释的其他节'));
+    expect(tomlText, contains('command = "npx"'));
+    expect(tomlText, isNot(contains('command = "old"')));
+    expect(tomlText, contains(r'C:\\Program Files\\VideoPublisher\\node.exe'));
+    await AIConfigManager.disconnect(AIToolKind.codex, configFile: codexFile);
+    expect(AIConfigManager.isConfigured(AIToolKind.codex, configFile: codexFile), isFalse);
+    final afterCodex = await codexFile.readAsString();
+    expect(afterCodex, contains('model = "gpt-5"'));
+    expect(afterCodex, contains('command = "npx"'));
   });
 }

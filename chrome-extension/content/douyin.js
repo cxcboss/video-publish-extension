@@ -175,6 +175,7 @@ class DouyinPublisher {
 
   stopAbortCheck() {
     if (this.abortCheckInterval) { clearInterval(this.abortCheckInterval); this.abortCheckInterval = null; }
+    if (this._loginQrWatcher) { clearInterval(this._loginQrWatcher); this._loginQrWatcher = null; }
   }
 
   // 平台改版应急：从 storage 读取选择器覆盖配置（无 UI，高级用户手动写入）
@@ -204,16 +205,25 @@ class DouyinPublisher {
     await this.waitForPageReady();
     if (this.aborted) return;
 
-    const taskName = VPEPure.customActivityName(settings, 'douyin') ?? this.parseTaskFromName(video.name)?.searchTerm;
+    // 登录检测：若当前停留在抖音登录页（扫码登录卡片），自动抓取高清二维码回传并等待登录完成
+    if (await this.checkAndHandleLoginPage()) return;
+    if (this.aborted) return;
+
+    const taskName = VPEPure.resolveTaskActivity(video, settings, 'douyin');
+    const customTitle = VPEPure.resolveTaskTitle(video);
+    const autoPublish = VPEPure.resolveTaskAutoPublish(video, settings);
 
     // 步骤2: 查找上传入口并上传视频
     this.notifyProgress('查找上传入口...', idx, totalVideos);
     const uploadInput = await this.findUploadInput();
-    if (!uploadInput) throw new Error('未找到上传入口，请确保在正确的发布页面');
+    if (!uploadInput) {
+      if (await this.checkAndHandleLoginPage()) return;
+      throw new Error('未找到上传入口，请确保在正确的发布页面');
+    }
     if (this.aborted) return;
 
     this.notifyProgress('上传视频中...', idx, totalVideos);
-    let file = await this.getVideoFile(videoPath, video.name);
+    let file = await this.getVideoFile(videoPath, video.name, video);
     if (!file) throw new Error('无法获取视频文件');
     if (this.aborted) return;
     const fileSize = file.size;
@@ -239,14 +249,15 @@ class DouyinPublisher {
     if (!uploadOk) step('上传检测超时，继续填写表单（点击发布前仍有按钮门禁兜底）...');
     if (this.aborted) return;
 
-    // 步骤3: 定时发布
-    if (settings.scheduledPublish && (video.scheduledTime || settings.scheduleTime)) {
+    // 步骤3: 定时发布（支持整批定时或单条视频独立指定 scheduledTime）
+    const needSchedule = Boolean(video.scheduledTime || (settings.scheduledPublish && settings.scheduleTime));
+    if (needSchedule) {
       this.notifyProgress('设置定时发布...', idx, totalVideos);
       // 保存原始定时时间用于 fallback
       if (!this._originalScheduleTime && settings.scheduleTime) {
         this._originalScheduleTime = settings.scheduleTime.replace('T', ' ');
       }
-      // 优先使用任务预分配的确定性时间（保证多视频严格递增且重试不变）
+      // 优先使用任务预分配或单条指定的确定性时间（保证多视频严格递增且重试不变）
       const scheduledTime = video.scheduledTime ||
         await this.getScheduledTime(video.platformIndex ?? videoIndex, !!settings.scheduledPublish);
       const schedOk = await this.setScheduledPublish(scheduledTime);
@@ -265,14 +276,33 @@ class DouyinPublisher {
       if (this.aborted) return;
     }
 
-    // 步骤5: 沿用原话题输入框及主编辑器兜底。
+    // 步骤5: 填写标题（如单条指定）与文案/话题
     this.reportStage('filling', videoIndex);
-    const topicText = VPEPure.topicText(settings, !!taskName);
+    if (customTitle) {
+      this.notifyProgress('填写作品标题...', idx, totalVideos);
+      const titleOk = await this.fillTitle(customTitle);
+      step(`作品标题填写${titleOk ? '成功' : '未命中输入框（已继续）'}`);
+      if (this.aborted) return;
+    }
+
+    const topicText = VPEPure.resolveTaskDescription(video, settings, !!taskName);
     this.notifyProgress('填写话题标签...', idx, totalVideos);
     if (!await this.fillTopics(topicText)) {
       await this.delay(350);
       const filled = await this.fillTopics(topicText);
       if (!filled && settings.customTopicsEnabled) throw new Error('未找到自定义话题输入框');
+    }
+
+    // 若为草稿待确认模式（autoPublish=false），填完后不点击发布，保留页面交由人工核对
+    if (!autoPublish) {
+      step('草稿确认模式：已上传并填完全部表单内容，保留页面等待人工确认发表');
+      this.notifyProgress('已填好待人工确认', idx, totalVideos, 'done');
+      this.reportPublishDone(videoIndex, video.name, {
+        status: 'draft_ready',
+        videoPath: video.videoDir || videoPath,
+        scheduled: needSchedule
+      });
+      return;
     }
 
     // 步骤6: 点击发布
@@ -298,7 +328,7 @@ class DouyinPublisher {
     const status = verifyResult.success ? 'success' : (verifyResult.unknown ? 'unknown' : 'failed');
     this.reportPublishDone(videoIndex, video.name, {
       status, error: verifyResult.error || '',
-      videoPath, scheduled: settings.scheduledPublish || false
+      videoPath: video.videoDir || videoPath, scheduled: needSchedule
     });
   }
 
@@ -365,11 +395,120 @@ class DouyinPublisher {
     }, { timeout: 10000, interval: 250, label: '上传入口' });
   }
 
-  async getVideoFile(videoPath, videoName) {
-    const sep = videoPath.includes('\\') && !videoPath.includes('/') ? '\\' : '/';
-    const fullPath = (videoPath.endsWith('/') || videoPath.endsWith('\\'))
-      ? `${videoPath}${videoName}`
-      : `${videoPath}${sep}${videoName}`;
+  /**
+   * 定位抖音登录页高清扫码二维码（基于实测：主文档内 img[aria-label="二维码"] / data:image/png;base64）
+   */
+  findDouyinLoginQrImage() {
+    const direct = document.querySelector('img[aria-label="二维码"], img[alt="二维码"]');
+    if (direct && this.isElementVisible(direct) && /^data:image\/png;base64,/i.test(direct.src || '')) {
+      return direct;
+    }
+    const bodyText = document.body?.innerText || '';
+    if (!bodyText.includes('扫码登录') && !bodyText.includes('抖音APP')) return null;
+    for (const img of document.querySelectorAll('img[src^="data:image/png;base64,"]')) {
+      if (!this.isElementVisible(img)) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width >= 100 && r.height >= 100) return img;
+    }
+    return null;
+  }
+
+  /**
+   * 检测当前是否处于抖音未登录页面；若是，直接抓取高清二维码发回 background/Agent 并持续监控 60s 自动换新，
+   * 检测到登录完成（含 SPA 路由跳转）立即通知 background 恢复发布流程
+   */
+  async checkAndHandleLoginPage() {
+    if (window.location.href.includes('/creator-micro/content/publish') && !this.findDouyinLoginQrImage()) {
+      return false;
+    }
+    // 兼容需要先点击“扫码登录”标签页才展示二维码的情况
+    if (!this.findDouyinLoginQrImage()) {
+      for (const el of document.querySelectorAll('div, span, button')) {
+        if (!this.isElementVisible(el)) continue;
+        if ((el.textContent || '').trim() === '扫码登录') {
+          el.click();
+          break;
+        }
+      }
+    }
+    const qrImg = await this.waitFor(() => this.findDouyinLoginQrImage(), {
+      timeout: 8000,
+      interval: 250,
+      maxAttempts: 35
+    });
+    if (!qrImg) return false;
+
+    let lastSrc = '';
+    const emitQr = (img) => {
+      if (!img?.src || img.src === lastSrc) return;
+      lastSrc = img.src;
+      try {
+        chrome.runtime.sendMessage({
+          action: 'agentLoginPrompt',
+          platform: 'douyin',
+          mode: 'qr_code',
+          message: '检测到抖音创作者平台未登录，请使用抖音 App 扫码登录，登录成功后将自动继续发布。',
+          qrDataUrl: img.src
+        }).catch(() => {});
+      } catch (_) {}
+    };
+
+    emitQr(qrImg);
+    if (this._loginQrWatcher) clearInterval(this._loginQrWatcher);
+    this._loginQrWatcher = setInterval(() => {
+      if (this.aborted) {
+        clearInterval(this._loginQrWatcher);
+        this._loginQrWatcher = null;
+        return;
+      }
+      if (window.location.href.includes('/creator-micro/')) {
+        clearInterval(this._loginQrWatcher);
+        this._loginQrWatcher = null;
+        try {
+          chrome.runtime.sendMessage({ action: 'agentLoginCompleted', platform: 'douyin' }).catch(() => {});
+        } catch (_) {}
+        return;
+      }
+      const cur = this.findDouyinLoginQrImage();
+      if (cur) emitQr(cur);
+    }, 2500);
+    return true;
+  }
+
+  /**
+   * 填写抖音作品标题（仅当单条任务显式指定 title 时调用）
+   */
+  async fillTitle(title) {
+    if (!title) return true;
+    const selectors = [
+      'input[placeholder*="填写作品标题"]',
+      'input[placeholder*="作品标题"]',
+      'input[placeholder*="添加作品标题"]',
+      'input[placeholder*="标题"]'
+    ];
+    let titleInput = null;
+    for (const sel of selectors) {
+      for (const inp of document.querySelectorAll(sel)) {
+        if (!this.isElementVisible(inp)) continue;
+        const ph = (inp.placeholder || '').toLowerCase();
+        if (ph.includes('搜索') || ph.includes('话题') || ph.includes('任务')) continue;
+        titleInput = inp;
+        break;
+      }
+      if (titleInput) break;
+    }
+    if (!titleInput) return false;
+    titleInput.focus();
+    await this.delay(80);
+    this.setNativeInputValue(titleInput, title);
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    titleInput.dispatchEvent(new Event('change', { bubbles: true }));
+    titleInput.blur();
+    return true;
+  }
+
+  async getVideoFile(videoPath, videoName, video = null) {
+    const fullPath = VPEPure.resolveVideoFilePath(video || { name: videoName }, videoPath);
     try {
       const base = await this.serverBaseUrl();
       const response = await fetch(`${base}/api/video/file?path=${encodeURIComponent(fullPath)}`);

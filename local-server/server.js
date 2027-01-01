@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const { execFile } = require('node:child_process');
 const desktop = require('./desktop');
+const agent = require('./agent');
 const { historyPage } = require('./insights');
 
 const app = express();
@@ -49,7 +50,7 @@ app.use((req, res, next) => {
 
   const origin = req.headers.origin;
   if (origin) {
-    if (!origin.startsWith('chrome-extension://')) {
+    if (!/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) {
       const hn = originHostname(origin);
       if (!LOOPBACK_HOSTS.has(hn) && !ALLOWED_ORIGIN_HOSTS.has(hn)) {
         return res.status(403).json({ error: '拒绝访问：来源不受信任' });
@@ -57,7 +58,7 @@ app.use((req, res, next) => {
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-VPE-Extension-Token');
     res.setHeader('Vary', 'Origin');
   } else if (req.headers['sec-fetch-site'] === 'cross-site') {
     return res.status(403).json({ error: '拒绝访问：跨站请求' });
@@ -67,7 +68,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // ========== 原子落盘与 JSON 容错加载 ==========
 
@@ -174,6 +175,11 @@ for (const file of ['history.html', 'history.css', 'history.js']) {
 }
 
 desktop.registerDesktop(app, { loadHistory, saveHistory, extensions: VIDEO_EXTENSIONS });
+const agentBridge = agent.registerAgent(app, {
+  extensions: VIDEO_EXTENSIONS,
+  getPort: () => server.address()?.port || PORT,
+  loadHistory
+});
 
 // ========== API ==========
 
@@ -489,7 +495,9 @@ app.get('/health', (req, res) => {
     timestamp: new Date().toISOString(),
     port: server.address()?.port || PORT,
     windowsShutdown: desktop.windowsShutdown,
-    diskExtensionVersion: readDiskExtensionVersion()
+    diskExtensionVersion: readDiskExtensionVersion(),
+    agentReady: true,
+    extensionOnline: agentBridge.isExtensionOnline()
   });
 });
 

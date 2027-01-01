@@ -234,3 +234,44 @@ test('assignScheduledTimes: 多视频按平台严格递增不倒挂，每相邻�
     }
   }
 });
+
+test('单条任务独立定制解析：跨目录路径、标题、文案+话题、活动、原创、自动发布与单条定时保留', () => {
+  assert.strictEqual(P.resolveVideoFilePath({ name: 'a.mp4', filePath: '/other/dir/a.mp4' }, '/fallback'), '/other/dir/a.mp4');
+  assert.strictEqual(P.resolveVideoFilePath({ name: 'a.mp4' }, '/fallback'), '/fallback/a.mp4');
+  assert.strictEqual(P.resolveVideoFilePath({ name: 'a.mp4' }, 'D:\\clips'), 'D:\\clips\\a.mp4');
+
+  assert.strictEqual(P.resolveTaskTitle({ title: '  我的爆款标题  ' }), '我的爆款标题');
+  assert.strictEqual(P.resolveTaskTitle({}), '');
+
+  assert.strictEqual(
+    P.resolveTaskDescription({ description: '今日试玩', topics: ['小游戏', '#休闲'] }, {}),
+    '今日试玩\n#小游戏 #休闲'
+  );
+  assert.strictEqual(P.resolveTaskDescription({ description: '纯文案' }, {}), '纯文案');
+  assert.strictEqual(P.resolveTaskDescription({}, { customTopicsEnabled: false }, true), '#抖音小游戏');
+
+  assert.strictEqual(P.resolveTaskActivity({ name: '小游戏-旧.mp4', activity: '便当小家' }, {}, 'weixin'), '便当小家');
+  assert.strictEqual(P.resolveTaskActivity({ name: '小游戏-旧.mp4', activity: '' }, {}, 'weixin'), null);
+  assert.strictEqual(
+    P.resolveTaskActivity({ name: '普通.mp4', douyinActivity: '抖音星图A', weixinActivity: '微信活动B' }, {}, 'douyin'),
+    '抖音星图A'
+  );
+  assert.strictEqual(
+    P.resolveTaskActivity({ name: '普通.mp4', douyinActivity: '抖音星图A', weixinActivity: '微信活动B' }, {}, 'weixin'),
+    '微信活动B'
+  );
+
+  assert.strictEqual(P.resolveTaskOriginal({ name: '普通.mp4', declareOriginal: true }, { declareOriginal: false }), true);
+  assert.strictEqual(P.resolveTaskOriginal({ name: '原创-1.mp4', declareOriginal: false }, { declareOriginal: true }), false);
+
+  assert.strictEqual(P.resolveTaskAutoPublish({ autoPublish: false }, { autoPublish: true }), false);
+  assert.strictEqual(P.resolveTaskAutoPublish({}, {}), true);
+
+  // assignScheduledTimes 保留单条显式指定的定时时间
+  const customAssigned = P.assignScheduledTimes([
+    { name: '1.mp4', platform: 'douyin', scheduledTime: '2027-05-01 09:00' },
+    { name: '2.mp4', platform: 'douyin', scheduledTime: '2027-05-02 18:30' }
+  ], { scheduledPublish: true, scheduleTime: '2027-05-01T08:00' });
+  assert.strictEqual(customAssigned[0].scheduledTime, '2027-05-01 09:00');
+  assert.strictEqual(customAssigned[1].scheduledTime, '2027-05-02 18:30');
+});

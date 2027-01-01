@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "视频发布助手",
-  "version": "2.12.0",
-  "description": "支持抖音和视频号的批量发布、定时发布和自定义话题。",
+  "version": "2.13.0",
+  "description": "支持抖音和视频号的批量发布、定时发布、自定义话题与 AI Agent 一键控制。",
   "permissions": [
     "storage",
     "tabs",
@@ -13,6 +13,7 @@
   "host_permissions": [
     "https://creator.douyin.com/*",
     "https://channels.weixin.qq.com/*",
+    "https://open.weixin.qq.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
@@ -41,6 +42,17 @@
       "js": ["shared/pure.js", "content/weixin.js"],
       "run_at": "document_start",
       "all_frames": true
+    },
+    {
+      "matches": ["https://open.weixin.qq.com/connect/qrconnect*"],
+      "js": ["content/weixin-login.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://localhost/agent-wake*", "http://127.0.0.1/agent-wake*"],
+      "js": ["content/wake.js"],
+      "run_at": "document_idle"
     }
   ],
   "icons": {

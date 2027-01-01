@@ -195,8 +195,9 @@ function addRecord(record) {
   if (record.error) text.append(element('p', 'error', record.error));
 
   const status = record.status === 'success' && record.scheduled ? 'scheduled' : record.status;
-  const label = { success: '已发布', scheduled: '已定时', failed: '失败', unknown: '结果未知', unpublished: '未发布' }[status];
-  const badge = element('span', 'status ' + (label ? status : 'unknown'), label || '结果未知');
+  const label = { success: '已发布', scheduled: '已定时', draft_ready: '待确认草稿', failed: '失败', unknown: '结果未知', unpublished: '未发布' }[status];
+  const badgeClass = status === 'draft_ready' ? 'scheduled' : (label ? status : 'unknown');
+  const badge = element('span', 'status ' + badgeClass, label || '结果未知');
   if (status === 'scheduled' && record.scheduledTime) badge.title = '预约时间 ' + record.scheduledTime;
   const actions = element('div', 'actions');
   if (canPlay && record.status !== 'success') actions.append(button('retry', '加入重发队列', 'refresh', 'retry'));

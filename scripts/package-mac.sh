@@ -89,4 +89,6 @@ if [[ $(uname -m) != arm64 ]]; then
   echo "Cross-build service tests on $(uname -m) with $("$runtime" --version)"
 fi
 "$picker" --check
-VPE_TEST_SERVER_DIR="$contents/Resources/local-server" "$runtime" --test tests/server.test.js
+test -f "$contents/Resources/local-server/agent.js"
+test -f "$contents/Resources/local-server/mcp-server.js"
+VPE_TEST_SERVER_DIR="$contents/Resources/local-server" "$runtime" --test tests/server.test.js tests/agent.test.js

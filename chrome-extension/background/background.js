@@ -4,6 +4,7 @@ importScripts('../shared/pure.js');
 
 const TIMEOUT_ALARM = 'vpe-publish-timeout';
 const NEXT_ALARM = 'vpe-publish-next';
+const AGENT_POLL_ALARM = 'vpe-agent-poll';
 const PERSIST_KEY = '_vpe_publish_state';
 const LAST_QUEUE_KEY = '_vpe_last_queue';
 const SKIP_KEY = '_vpe_skip_names';
@@ -17,8 +18,11 @@ let publishState = {
   scheduledTime: null, expectedTimestamp: null, debuggerAttached: false,
   publishRecords: [], retryCounts: {}, timeoutTimer: null, nextVideoTimer: null,
   totalVideos: 0,
+  // AI Agent 任务联动状态
+  agentJobId: null,
+  waitingLogin: false,
   // 重试重构：阶段机状态
-  stage: 'idle',          // loading | uploading | filling | clicked | verifying | done | failed
+  stage: 'idle',          // loading | uploading | filling | waiting_login | clicked | verifying | done | failed
   clickedPublish: false,  // 已点击发布按钮（安全边界：此阶段后绝不自动重试）
   verifyWaited: false,    // 验证阶段是否已延长过等待
   // 持久化恢复用
@@ -64,6 +68,8 @@ async function persistState() {
         retryCounts: publishState.retryCounts,
         totalVideos: publishState.totalVideos,
         stage: publishState.stage,
+        agentJobId: publishState.agentJobId || null,
+        waitingLogin: !!publishState.waitingLogin,
         clickedPublish: publishState.clickedPublish,
         submittingFrame: publishState.submittingFrame,
         verifyWaited: publishState.verifyWaited,
@@ -270,24 +276,153 @@ function clearNextVideoSchedule() {
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (!publishState.isPublishing) return;
-  if (alarm.name === TIMEOUT_ALARM) {
-    if (!publishState.timeoutDeadline || alarm.scheduledTime < publishState.timeoutDeadline) return;
-    publishState.timeoutDeadline = null;
-    handlePublishTimeout().catch(e => console.error(`${BG_LOG} 超时处理异常:`, e));
-  } else if (alarm.name === NEXT_ALARM) {
-    if (!publishState.nextVideoDeadline || alarm.scheduledTime < publishState.nextVideoDeadline) return;
-    publishState.nextVideoDeadline = null;
-    if (publishState.isPublishing) publishNextVideo().catch(e => console.error(`${BG_LOG} 下一视频推进异常:`, e));
+  if (alarm.name === AGENT_POLL_ALARM) {
+    restoreReady.then(() => pollAgentBridge()).catch(() => {});
+    return;
   }
+  restoreReady.then(() => {
+    if (!publishState.isPublishing) return;
+    if (alarm.name === TIMEOUT_ALARM) {
+      if (!publishState.timeoutDeadline || alarm.scheduledTime < publishState.timeoutDeadline) return;
+      publishState.timeoutDeadline = null;
+      handlePublishTimeout().catch(e => console.error(`${BG_LOG} 超时处理异常:`, e));
+    } else if (alarm.name === NEXT_ALARM) {
+      if (!publishState.nextVideoDeadline || alarm.scheduledTime < publishState.nextVideoDeadline) return;
+      publishState.nextVideoDeadline = null;
+      if (publishState.isPublishing) publishNextVideo().catch(e => console.error(`${BG_LOG} 下一视频推进异常:`, e));
+    }
+  }).catch(() => {});
 });
+
+// ========== AI Agent 桥接（心跳、自动认领、状态同步与远程控制指令） ==========
+
+let agentPollTimer = null;
+let agentClaiming = false;
+
+async function reportAgentUpdate(payload) {
+  const jobId = payload?.jobId || publishState.agentJobId;
+  if (!jobId) return;
+  try {
+    const base = await serverBaseUrl();
+    await fetch(`${base}/api/agent/extension/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, jobId }),
+      signal: AbortSignal.timeout(4000)
+    });
+  } catch (_) {}
+}
+
+async function reportAgentLoginPrompt(message) {
+  const jobId = message?.jobId || publishState.agentJobId;
+  if (!jobId) return;
+  try {
+    const base = await serverBaseUrl();
+    await fetch(`${base}/api/agent/extension/login-prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobId,
+        platform: message.platform || publishState.platform,
+        mode: message.mode || 'qr_code',
+        nickname: message.nickname || null,
+        message: message.message || '',
+        qrDataUrl: message.qrDataUrl || null
+      }),
+      signal: AbortSignal.timeout(6000)
+    });
+  } catch (_) {}
+}
+
+async function handleAgentCommands(commands) {
+  if (!Array.isArray(commands) || !commands.length) return;
+  for (const cmd of commands) {
+    if (cmd.type === 'switch_to_qr') {
+      if (publishState.isPublishing && publishState.targetTabId &&
+          (!cmd.jobId || cmd.jobId === publishState.agentJobId)) {
+        publishState.settings.preferQuickLogin = false;
+        chrome.tabs.sendMessage(publishState.targetTabId, {
+          action: 'switchToWeixinQr',
+          jobId: publishState.agentJobId
+        }).catch(() => {});
+      }
+    } else if (cmd.type === 'stop_job') {
+      if (publishState.isPublishing && (!cmd.jobId || cmd.jobId === publishState.agentJobId)) {
+        await stopPublishCompletely();
+      }
+    }
+  }
+}
+
+async function pollAgentBridge({ claimIfReady = true } = {}) {
+  if (!chrome.runtime?.id) return;
+  await restoreReady;
+  try {
+    const base = await serverBaseUrl();
+    const resp = await fetch(`${base}/api/agent/extension/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        version: EXT_VERSION,
+        isPublishing: !!(publishState.isPublishing || publishState.finishing),
+        currentJobId: publishState.agentJobId || null
+      }),
+      signal: AbortSignal.timeout(2500)
+    });
+    if (!resp.ok) return;
+    const data = await resp.json().catch(() => ({}));
+    if (data.commands?.length) await handleAgentCommands(data.commands);
+    if (claimIfReady && data.hasPendingJob && !publishState.isPublishing && !publishState.finishing && !agentClaiming) {
+      agentClaiming = true;
+      try {
+        const claimResp = await fetch(`${base}/api/agent/extension/claim`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(3000)
+        });
+        if (!claimResp.ok) return;
+        const { job } = await claimResp.json().catch(() => ({}));
+        if (!job?.tasks?.length) return;
+        console.log(BG_LOG, '已认领 AI Agent 发布任务:', job.id, '共', job.tasks.length, '条');
+        await handleStartPublishFlow({
+          videos: job.tasks,
+          settings: job.settings || {},
+          videoPath: job.tasks[0]?.videoDir || '',
+          platform: job.tasks[0]?.platform || 'douyin',
+          agentJobId: job.id
+        });
+      } catch (err) {
+        console.error(BG_LOG, '启动 AI Agent 任务失败:', err);
+        if (data.pendingJobId) {
+          await reportAgentUpdate({ jobId: data.pendingJobId, status: 'failed', error: err.message, summary: '启动失败' });
+        }
+      } finally {
+        agentClaiming = false;
+      }
+    }
+  } catch (_) {}
+}
+
+function ensureAgentBridgePolling() {
+  if (!chrome.runtime?.id) return;
+  try { chrome.alarms.create(AGENT_POLL_ALARM, { periodInMinutes: 0.5 }); } catch (_) {}
+  if (!agentPollTimer) {
+    // SW 活跃期间每 2 秒心跳一次，既保持秒级接单响应，又能即时接收切换扫码/停止指令
+    agentPollTimer = setInterval(() => { pollAgentBridge().catch(() => {}); }, 2000);
+  }
+  pollAgentBridge().catch(() => {});
+}
+
+chrome.runtime?.onStartup?.addListener?.(() => ensureAgentBridgePolling());
+chrome.runtime?.onInstalled?.addListener?.(() => ensureAgentBridgePolling());
 
 // ========== 消息处理 ==========
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // 旧页面的阶段和结果可能在用户停止并重新开始后才送达。
   if (sender.tab && sender.tab.id !== publishState.targetTabId &&
-      ['publishStage', 'douyinPublishDone', 'weixinPublishDone', 'setExpectedTimestamp'].includes(message.action)) {
+      ['publishStage', 'douyinPublishDone', 'weixinPublishDone', 'setExpectedTimestamp', 'agentLoginPrompt', 'agentLoginCompleted'].includes(message.action)) {
     sendResponse({ ignored: true });
     return;
   }
@@ -297,6 +432,86 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return;
   }
   switch (message.action) {
+    case 'agentWake': {
+      // 由 /agent-wake 极简页面触发：
+      // 1) 严格校验顶级框架且端口匹配当前配置的 serverPort，绝不误关其他端口页面
+      // 2) 先认领待办任务创建新发布页，再检查同窗口至少剩 2 个标签页时才关闭唤醒页，防止冷启动 Chrome 进程退出
+      const wakeTabId = sender.tab?.id;
+      const wakeWindowId = sender.tab?.windowId;
+      const wakeUrl = sender.tab?.url || '';
+      const isTopFrame = sender.frameId === 0 || sender.frameId === undefined;
+      (async () => {
+        ensureAgentBridgePolling();
+        await pollAgentBridge();
+        if (wakeTabId && isTopFrame) {
+          const base = await serverBaseUrl();
+          const expectedPort = new URL(base).port || '3000';
+          const exactRe = new RegExp(`^http:\\/\\/(localhost|127\\.0\\.0\\.1):${expectedPort}\\/agent-wake\\/?$`);
+          if (exactRe.test(wakeUrl)) {
+            const tabs = wakeWindowId !== undefined && chrome.tabs.query
+              ? await chrome.tabs.query({ windowId: wakeWindowId }).catch(() => [])
+              : [];
+            if (!chrome.tabs.query || tabs.length > 1) {
+              await chrome.tabs.remove(wakeTabId).catch(() => {});
+            }
+          }
+        }
+      })().then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    case 'weixinLoginFrameReady': {
+      const tabId = sender.tab?.id;
+      const shouldHandle = Boolean(
+        tabId && isCurrent(publishState, tabId) &&
+        publishState.platform === 'weixin' &&
+        (publishState.waitingLogin || (sender.tab?.url || '').includes('channels.weixin.qq.com/login'))
+      );
+      if (shouldHandle && !publishState.waitingLogin) {
+        publishState.waitingLogin = true;
+        publishState.stage = 'waiting_login';
+        startPublishTimeout(300000);
+      }
+      sendResponse({
+        shouldHandle,
+        preferQuickLogin: publishState.settings?.preferQuickLogin !== false,
+        jobId: publishState.agentJobId || null
+      });
+      break;
+    }
+    case 'agentLoginCompleted': {
+      const tabId = sender.tab?.id;
+      if (tabId && isCurrent(publishState, tabId) && publishState.waitingLogin) {
+        publishState.waitingLogin = false;
+        publishState.commandSent = false;
+        publishState.stage = 'loading';
+        startPublishTimeout();
+        reportAgentUpdate({
+          status: 'running',
+          currentIndex: publishState.currentIndex,
+          summary: `${publishState.platform === 'douyin' ? '抖音' : '微信视频号'}登录成功，正在自动继续发布...`,
+          clearLogin: true
+        }).catch(() => {});
+        const publishUrl = publishState.platform === 'douyin'
+          ? 'https://creator.douyin.com/creator-micro/content/publish'
+          : 'https://channels.weixin.qq.com/platform/post/create';
+        chrome.tabs.update(tabId, { url: publishUrl }).catch(() => {});
+      }
+      sendResponse({ ok: true });
+      break;
+    }
+    case 'agentLoginPrompt': {
+      if (publishState.isPublishing) {
+        publishState.waitingLogin = true;
+        publishState.stage = 'waiting_login';
+        // 进入登录等待态，将超时放宽至 5 分钟，避免用户扫码期间误判超时关闭登录页
+        startPublishTimeout(300000);
+        sendProgress(message.message || '等待账号登录确认...', 'publishing', publishState.currentIndex, publishState.videos.length);
+        reportAgentLoginPrompt(message).finally(() => sendResponse({ success: true }));
+        return true;
+      }
+      sendResponse({ success: true });
+      break;
+    }
     case 'beginSubmit': {
       // 同一发布页可能有多个 iframe。最终点击之前先占用本次提交，避免超时与点击同时发生。
       const run = publishState;
@@ -393,6 +608,13 @@ async function handleStageUpdate(message) {
       !STAGE_CLICKED_OR_AFTER.includes(stage)) return;
   publishState.stage = stage;
   console.log(BG_LOG, '阶段:', stage, '视频', publishState.currentIndex);
+  if (publishState.agentJobId) {
+    reportAgentUpdate({
+      status: stage === 'waiting_login' ? 'waiting_login' : 'running',
+      currentIndex: publishState.currentIndex,
+      taskUpdate: { index: publishState.currentIndex, status: 'publishing', stage }
+    }).catch(() => {});
+  }
 
   if (stage === 'uploading' && message.videoSize) {
     // 上传阶段超时按视频大小自适应：每 10MB 额外 5s，上限 30 分钟
@@ -447,7 +669,18 @@ async function stopPublishCompletely() {
   run.targetTabId = null;
   run.debuggerAttached = run.commandSent = false;
   run.stage = 'idle';
+  run.waitingLogin = false;
   run.clickedPublish = run.verifyWaited = false;
+  if (run.agentJobId) {
+    cleanup.push(reportAgentUpdate({
+      jobId: run.agentJobId,
+      status: 'stopped',
+      currentIndex: run.currentIndex,
+      summary: '发布任务已停止',
+      clearLogin: true,
+      taskUpdate: inProgress ? { index: run.currentIndex, status: 'unpublished', stage: 'stopped' } : undefined
+    }));
+  }
   await Promise.all(cleanup);
   if (inProgress) {
     run.publishRecords.push({
@@ -493,6 +726,8 @@ async function handleStartPublishFlow(message) {
   publishState = {
     isPublishing: true, videos: normalizedVideos, settings: message.settings,
     batchId: crypto.randomUUID(),
+    agentJobId: message.agentJobId || null,
+    waitingLogin: false,
     videoPath: message.videoPath, currentIndex: 0, targetTabId: null,
     platform: normalizedVideos[0].platform || message.platform, commandSent: false, scheduledTime: t,
     _originalScheduledTime: t,  // 保存原始定时时间，不被覆盖
@@ -542,6 +777,15 @@ async function handleStartPublishFlow(message) {
     clearSkipNames();
     clearAbortFlag();
     clearPersistedState();
+    if (run.agentJobId) {
+      reportAgentUpdate({
+        jobId: run.agentJobId,
+        status: 'failed',
+        error: e.message || '发布流程异常终止',
+        summary: '发布流程异常终止',
+        clearLogin: true
+      }).catch(() => {});
+    }
     sendProgress('发布流程异常终止: ' + e.message, 'error', publishState.currentIndex, publishState.videos.length, true);
   }
 }
@@ -577,11 +821,21 @@ async function publishNextVideo() {
   const video = run.videos[run.currentIndex];
   run.platform = video.platform || run.platform;
   run.stage = 'idle';
+  run.waitingLogin = false;
   run.submittingFrame = null;
   run.clickedPublish = run.verifyWaited = false;
   run.expectedTimestamp = null;
   run.taskScheduledTime = null;
   console.log(BG_LOG, '发布:', publishState.currentIndex, video.name);
+  if (run.agentJobId) {
+    reportAgentUpdate({
+      status: 'running',
+      currentIndex: run.currentIndex,
+      summary: `正在处理第 ${run.currentIndex + 1}/${run.videos.length} 条: ${video.name}`,
+      clearLogin: true,
+      taskUpdate: { index: run.currentIndex, status: 'publishing', stage: 'loading', scheduledTime: video.scheduledTime || null }
+    }).catch(() => {});
+  }
   sendProgress(`发布中: ${video.name}`, 'publishing', publishState.currentIndex, publishState.videos.length);
 
   clearPublishTimeout();
@@ -623,12 +877,16 @@ async function publishNextVideo() {
 }
 
 function needsDebugger(run) {
-  // 仅视频号且当前视频确需定时发布时才附加调试器，避免无意义拦截抖音分片上传或视频号立即发布首条
+  // 仅视频号且当前视频确需定时发布（支持单条定时、整批定时或多视频自动顺延）时才附加调试器
   if (run.platform !== 'weixin') return false;
   const video = run.videos[run.currentIndex];
   const count = video?.platformTotal ?? run.videos.length;
   const pos = video?.platformIndex ?? run.currentIndex;
-  return !!(run.settings.scheduledPublish || (count > 1 && pos >= 1));
+  return Boolean(
+    (typeof video?.scheduledTime === 'string' && video.scheduledTime.length > 0) ||
+    run.settings.scheduledPublish ||
+    (count > 1 && pos >= 1 && video?.scheduledTime !== null)
+  );
 }
 
 // ========== 超时重试（重试重构：按阶段分流） ==========
@@ -645,6 +903,48 @@ async function handlePublishTimeout() {
 
   const idx = publishState.currentIndex;
   const stage = run.stage;
+  // 登录等待超时：直接中止本批未登录任务，绝不触发自动重试反复开新标签页弹登录
+  if (stage === 'waiting_login' || run.waitingLogin) {
+    const loginErr = '等待账号登录超时（5 分钟未完成登录），请登录后重新发起';
+    const currentVideo = run.videos[idx];
+    run.waitingLogin = false;
+    run.isPublishing = false;
+    clearPublishTimeout();
+    clearNextVideoSchedule();
+    if (run.targetTabId) {
+      detachDebugger(run.targetTabId);
+      chrome.tabs.sendMessage(run.targetTabId, { action: 'abortPublish', force: true }).catch(() => {});
+      run.targetTabId = null;
+    }
+    if (currentVideo) {
+      run.publishRecords.push({
+        videoName: currentVideo.name,
+        videoPath: currentVideo.videoDir || run.videoPath || '',
+        platform: run.platform,
+        publishTime: new Date().toISOString(),
+        status: 'failed',
+        submitted: false,
+        error: loginErr,
+        scheduled: false
+      });
+      await updateLastQueueStatus(currentVideo, 'failed');
+    }
+    if (run.agentJobId) {
+      await reportAgentUpdate({
+        jobId: run.agentJobId,
+        status: 'failed',
+        currentIndex: idx,
+        summary: loginErr,
+        error: loginErr,
+        clearLogin: true,
+        taskUpdate: { index: idx, status: 'failed', stage: 'waiting_login', error: loginErr }
+      });
+    }
+    await clearPersistedState();
+    sendProgress(loginErr, 'error', idx, run.videos.length, true);
+    _doneLock = false;
+    return;
+  }
   if (run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(stage)) {
     _doneLock = false;
     // 提交后再给一次验证时间。仍无明确结果时记为未知，绝不再次提交。
@@ -706,19 +1006,36 @@ async function finishAllPublish() {
   }
   const base = await serverBaseUrl();
   const allSuccess = run.videos.length > 0 && run.publishRecords.length === run.videos.length &&
-    run.publishRecords.every(record => record.status === 'success');
+    run.publishRecords.every(record => record.status === 'success' || record.status === 'draft_ready');
   let ticket;
   if (run.settings.autoShutdown === true && !run.stopped && saved && allSuccess) {
     ticket = (await desktopRequest('prepare', run))?.ticket;
   }
   if (run.stopped || publishState !== run) { run.finishing = false; return; }
-  let summary = allSuccess ? '全部完成' : '已结束，部分任务未成功';
+  const draftCount = run.publishRecords.filter(r => r.status === 'draft_ready').length;
+  let summary = allSuccess
+    ? (draftCount > 0 ? `全部处理完成（${draftCount} 条已填好待人工确认发表）` : '全部完成')
+    : '已结束，部分任务未成功';
   if (run.settings.autoShutdown && !ticket) summary += '，未启动关机';
   if (!saved) summary += '，部分记录未保存';
-  const query = run.batchId ? '?batch=' + encodeURIComponent(run.batchId) : '';
-  const hash = ticket ? '#shutdown=' + encodeURIComponent(ticket) : '';
-  try { await chrome.tabs.create({ url: base + '/' + query + hash }); }
-  catch (_) { summary += '，未打开统计页'; }
+  if (run.agentJobId) {
+    const anySucceeded = run.publishRecords.some(r => r.status === 'success' || r.status === 'draft_ready');
+    const firstError = run.publishRecords.find(r => r.error)?.error || '';
+    await reportAgentUpdate({
+      jobId: run.agentJobId,
+      status: anySucceeded ? 'completed' : 'failed',
+      currentIndex: run.videos.length,
+      summary,
+      error: anySucceeded ? '' : (firstError || '全部任务均未成功'),
+      clearLogin: true
+    });
+  }
+  if (!run.agentJobId) {
+    const query = run.batchId ? '?batch=' + encodeURIComponent(run.batchId) : '';
+    const hash = ticket ? '#shutdown=' + encodeURIComponent(ticket) : '';
+    try { await chrome.tabs.create({ url: base + '/' + query + hash }); }
+    catch (_) { summary += '，未打开统计页'; }
+  }
   run.finishing = false;
   if (publishState === run && !run.stopped) sendProgress(summary, 'done', 1, 1, true);
 }
@@ -732,16 +1049,118 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     await attachDebugger(tabId);
   }
   if (!publishState.isPublishing || publishState.targetTabId !== tabId) return;
+  const url = changeInfo.url || tab?.url || '';
+  // 同时响应 SPA 路由变化（不触发整页 complete 的前端跳转）
+  if (changeInfo.url && publishState.waitingLogin) {
+    if (publishState.platform === 'weixin' && url.includes('channels.weixin.qq.com/platform') && !url.includes('oauth-callback')) {
+      publishState.waitingLogin = false;
+      publishState.commandSent = false;
+      publishState.stage = 'loading';
+      startPublishTimeout();
+      await reportAgentUpdate({
+        status: 'running',
+        currentIndex: publishState.currentIndex,
+        summary: '微信视频号登录成功，正在自动继续发布...',
+        clearLogin: true
+      });
+      if (!url.includes('/platform/post/create')) {
+        chrome.tabs.update(tabId, { url: 'https://channels.weixin.qq.com/platform/post/create' }).catch(() => {});
+        return;
+      }
+    } else if (publishState.platform === 'douyin' && url.includes('creator.douyin.com/creator-micro/')) {
+      publishState.waitingLogin = false;
+      publishState.commandSent = false;
+      publishState.stage = 'loading';
+      startPublishTimeout();
+      await reportAgentUpdate({
+        status: 'running',
+        currentIndex: publishState.currentIndex,
+        summary: '抖音登录成功，正在自动继续发布...',
+        clearLogin: true
+      });
+      if (!url.includes('/creator-micro/content/publish')) {
+        chrome.tabs.update(tabId, { url: 'https://creator.douyin.com/creator-micro/content/publish' }).catch(() => {});
+        return;
+      }
+    }
+  }
+  // 抖音打开 /publish 后前端 JS 跳转至登录首页时，复位 commandSent 以便对登录页下发二维码检测命令
+  if (changeInfo.url && publishState.platform === 'douyin' && !publishState.clickedPublish && !publishState.waitingLogin &&
+      url.includes('creator.douyin.com') && !url.includes('/creator-micro/content/publish')) {
+    publishState.commandSent = false;
+  }
   if (changeInfo.status === 'complete') {
     if (publishState.platform === 'weixin') {
-      if (tab.url?.includes('/platform/post/list') &&
+      if (url.includes('/platform/post/list') &&
           (publishState.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(publishState.stage))) {
         await handleVideoPublishDone();
         return;
       }
-      if (tab.url && tab.url.includes('/platform/post/create') && !publishState.commandSent) await sendPublishCommand(tabId);
+      // 检测到视频号跳转到登录页：幂等进入登录等待，并通过带回执有限重试 + iframe 反向就绪握手双保险唤醒
+      if (url.includes('channels.weixin.qq.com/login')) {
+        if (publishState.waitingLogin) return;
+        publishState.waitingLogin = true;
+        publishState.commandSent = false;
+        publishState.stage = 'waiting_login';
+        startPublishTimeout(300000);
+        const runRef = publishState;
+        await reportAgentUpdate({
+          status: 'waiting_login',
+          currentIndex: runRef.currentIndex,
+          summary: '检测到微信视频号未登录，正在检查微信快捷登录或二维码...'
+        });
+        (async () => {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            await sleep(800);
+            if (!isCurrent(runRef, tabId) || !runRef.waitingLogin) return;
+            try {
+              const resp = await chrome.tabs.sendMessage(tabId, {
+                action: 'startWeixinLogin',
+                preferQuickLogin: runRef.settings?.preferQuickLogin !== false,
+                jobId: runRef.agentJobId || null
+              });
+              if (resp?.ok) return;
+            } catch (_) {}
+          }
+        })();
+        return;
+      }
+      // 登录完成自动回到平台首页时，重定向回发表页继续执行
+      if (publishState.waitingLogin && url.includes('channels.weixin.qq.com/platform') && !url.includes('oauth-callback')) {
+        publishState.waitingLogin = false;
+        publishState.commandSent = false;
+        publishState.stage = 'loading';
+        startPublishTimeout();
+        await reportAgentUpdate({
+          status: 'running',
+          currentIndex: publishState.currentIndex,
+          summary: '微信视频号登录成功，正在自动继续发布...',
+          clearLogin: true
+        });
+        if (!url.includes('/platform/post/create')) {
+          chrome.tabs.update(tabId, { url: 'https://channels.weixin.qq.com/platform/post/create' }).catch(() => {});
+          return;
+        }
+      }
+      if (url.includes('/platform/post/create') && !publishState.commandSent) await sendPublishCommand(tabId);
     } else {
-      await sendPublishCommand(tabId);
+      if (publishState.waitingLogin && url.includes('creator.douyin.com/creator-micro/')) {
+        publishState.waitingLogin = false;
+        publishState.commandSent = false;
+        publishState.stage = 'loading';
+        startPublishTimeout();
+        await reportAgentUpdate({
+          status: 'running',
+          currentIndex: publishState.currentIndex,
+          summary: '抖音登录成功，正在自动继续发布...',
+          clearLogin: true
+        });
+        if (!url.includes('/creator-micro/content/publish')) {
+          chrome.tabs.update(tabId, { url: 'https://creator.douyin.com/creator-micro/content/publish' }).catch(() => {});
+          return;
+        }
+      }
+      if (!publishState.waitingLogin) await sendPublishCommand(tabId);
     }
   }
 });
@@ -787,26 +1206,46 @@ async function handlePublishCompleted(message) {
     return;
   }
 
-  const detail = status === 'success' ? 'done' : 'error';
-  const statusText = status === 'success' ? '完成' : (status === 'unknown' ? '结果未知' : '失败');
+  const detail = (status === 'success' || status === 'draft_ready') ? 'done' : 'error';
+  const statusText = status === 'success'
+    ? '完成'
+    : (status === 'draft_ready' ? '已填好待确认' : (status === 'unknown' ? '结果未知' : '失败'));
   sendProgress(`${statusText}: ${videoName}`, detail, idx + 1, publishState.videos.length);
+  const recordScheduledTime = message.scheduled ? (run.taskScheduledTime || run.videos[idx]?.scheduledTime || run.scheduledTime) : null;
   publishState.publishRecords.push({
-    videoName, videoPath: message.videoPath || publishState.videoPath || '',
+    videoName, videoPath: message.videoPath || run.videos[idx]?.videoDir || publishState.videoPath || '',
     platform: publishState.platform, publishTime: new Date().toISOString(),
-    status, submitted, error: status === 'success' ? '' : (message.error || '发布失败'),
+    status, submitted, error: (status === 'success' || status === 'draft_ready') ? '' : (message.error || '发布失败'),
     scheduled: message.scheduled || false,
-    scheduledTime: message.scheduled ? (run.taskScheduledTime || run.videos[idx]?.scheduledTime || run.scheduledTime) : null
+    scheduledTime: recordScheduledTime
   });
+  if (run.agentJobId) {
+    reportAgentUpdate({
+      currentIndex: idx,
+      clearLogin: true,
+      taskUpdate: {
+        index: idx,
+        status,
+        stage: status === 'draft_ready' ? 'draft_ready' : 'done',
+        error: (status === 'success' || status === 'draft_ready') ? '' : (message.error || '发布失败'),
+        scheduledTime: recordScheduledTime
+      }
+    }).catch(() => {});
+  }
   updateLastQueueStatus(run.videos[idx], submitted && status === 'failed' ? 'submitted' : status);
   run.submittingFrame = null;
   publishState.stage = 'idle';
+  publishState.waitingLogin = false;
   publishState.clickedPublish = false;
   publishState.verifyWaited = false;
   if (publishState.targetTabId) detachDebugger(publishState.targetTabId);
+  // autoPublish=false（草稿待人工确认）时必须保留该标签页不自动关闭
+  const keepTabOpen = status === 'draft_ready';
+  if (keepTabOpen) publishState.targetTabId = null;
   publishState.currentIndex++; publishState.debuggerAttached = false; publishState.commandSent = false;
   if (publishState.currentIndex < publishState.videos.length) {
     const old = publishState.targetTabId; publishState.targetTabId = null;
-    if (old) {
+    if (old && !keepTabOpen) {
       run.closingTabId = old;
       sleep(2000).then(() => {
         if (!run.stopped && run.closingTabId === old) chrome.tabs.remove(old).catch(() => {});
@@ -988,3 +1427,4 @@ const restoreReady = (async function restorePublishState() {
 })();
 
 console.log(BG_LOG, 'Service Worker started');
+ensureAgentBridgePolling();

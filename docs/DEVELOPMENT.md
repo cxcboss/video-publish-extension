@@ -145,6 +145,25 @@ MV3 Service Worker 无事件 30 秒后可能被回收，内存态全部丢失。
    - 「重新安装插件」必须先用 `shouldWarnDowngrade(installed, bundled)` 防止把在线更新的新版静默降级回内置旧版；更新/离线导入 ZIP 完成后必须弹出刷新引导对话框。
    - Windows 开机自启注册表值固定为 `"$exePath" --silent`，禁止使用一次性临时标记文件。
 
+## v2.13.0 AI Agent / MCP 接入与未登录自动处理架构
+
+1. **三层通信与安全边界**
+   - `local-server/mcp-server.js`（零外部依赖 stdio MCP Server）↔ `local-server/agent.js`（`/api/agent/*` 强制 `Authorization: Bearer <token>`，恒定时间比对，`agent_token.json` `0600` 排他创建）↔ `chrome-extension/background/background.js`（`/api/agent/extension/*` 强制合法 `chrome-extension://[a-p]{32}` + `application/json` + 活跃扩展身份锁定）。
+   - 严禁在 `/health`、日志或第三方配置文件明文暴露 `agentToken`（配置文件只传 `VPE_AGENT_TOKEN_FILE` 路径）。
+2. **默认 Chrome 自动启动与秒级唤醒（`/agent-wake` + `content/wake.js`）**
+   - `launchDefaultChrome` 仅接受严格匹配 `/^http:\/\/(localhost|127\.0\.0\.1):\d{1,5}\/agent-wake$/` 的本地地址。
+   - `background.js` 处理 `agentWake` 时必须先 `await pollAgentBridge()` 创建新发布页，校验 `sender.frameId === 0` 与精确端口后，仅在窗口标签页数 `> 1` 时关闭唤醒页，防止冷启动 Chrome 唯一标签页被关导致浏览器退出。
+3. **跨平台登录自动化约束（基于真机实测）**
+   - 微信视频号登录控件位于跨域 iframe `https://open.weixin.qq.com/connect/qrconnect*`，由 `content/weixin-login.js` 承担交互并通过 `weixinLoginFrameReady` 反向握手消除父页 `complete` 与 iframe 延迟加载竞态：
+     - Mac 微信快捷登录按钮：`button.js_quick_login_btn`（`微信快捷登录`），昵称 `.js_quick_login_nickname`；
+     - 切扫码按钮：`button.js_switchToNormal`（`使用其他头像、昵称或账号`），二维码图 `img.web_qrcode_img`，过期刷新 `button.js_refresh_qrcode`；
+     - 同一 `jobId` 必须幂等防重，20 秒未确认自动切扫码兜底。
+   - 抖音登录二维码位于主文档 `img[aria-label="二维码"]`（`512×512` PNG data URL，60 秒自动换新），登录完成后通过 `agentLoginCompleted` + `tabs.onUpdated` 双通道兼容 SPA 路由跳回发布页。
+   - `waiting_login` 超时（5 分钟）严禁走自动重试循环，必须直接终止任务并上报清晰失败原因；登录完成或任务终态自动清理 `0600` 临时二维码文件。
+4. **桌面端一键接入（`AIConfigManager.swift` / `ai_config.dart`）**
+   - 支持 Claude Desktop、Claude Code、Codex（TOML 节头解析须剔除引号外 `#` 注释，严禁破坏带行尾注释的邻居节）、OpenCode；写盘前自动保存 `.vpe-initial.bak` 与 `.vpe-backup.bak` 并采用原子替换。
+   - 新增 `local-server/` 运行脚本时，**必须同步登记到 `scripts/package-runtime.sh` 和 `win_app/pubspec.yaml`**，防止打包后的 DMG/EXE 缺模块启动崩溃。
+
 ## 本地开发
 
 ```bash

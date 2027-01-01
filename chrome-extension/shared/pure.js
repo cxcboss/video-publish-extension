@@ -83,6 +83,96 @@
   }
 
   /**
+   * 规范化单条任务的话题字段（支持字符串或字符串数组，自动补齐缺失的 # 前缀）
+   */
+  function normalizeTopicsField(topics) {
+    if (Array.isArray(topics)) {
+      return topics
+        .map(item => String(item ?? '').trim())
+        .filter(Boolean)
+        .map(tag => (tag.startsWith('#') ? tag : `#${tag}`))
+        .join(' ');
+    }
+    if (typeof topics === 'string') return topics.trim();
+    return '';
+  }
+
+  /**
+   * 解析单条视频的完整本地文件路径（优先使用单条 filePath，实现跨目录混发）
+   */
+  function resolveVideoFilePath(video, fallbackDir = '') {
+    if (typeof video?.filePath === 'string' && video.filePath.trim()) {
+      return video.filePath.trim();
+    }
+    const dir = String(fallbackDir || video?.videoDir || '');
+    const name = String(video?.name || '');
+    if (!dir) return name;
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    return (dir.endsWith('/') || dir.endsWith('\\')) ? `${dir}${name}` : `${dir}${sep}${name}`;
+  }
+
+  /**
+   * 解析单条视频标题（抖音作品标题 / 视频号短标题）；未提供时返回空串
+   */
+  function resolveTaskTitle(video) {
+    return typeof video?.title === 'string' ? video.title.trim() : '';
+  }
+
+  /**
+   * 解析单条视频的正文描述与话题（优先单条 description/topics，未提供时回退批量 topicText）
+   */
+  function resolveTaskDescription(video, settings, hasStarTask = false) {
+    const hasDesc = typeof video?.description === 'string' && video.description.trim().length > 0;
+    const topicsStr = normalizeTopicsField(video?.topics);
+    const hasTopics = topicsStr.length > 0;
+    if (hasDesc || hasTopics) {
+      if (hasDesc && hasTopics) return `${video.description.trim()}\n${topicsStr}`;
+      return hasDesc ? video.description.trim() : topicsStr;
+    }
+    return topicText(settings, hasStarTask);
+  }
+
+  /**
+   * 解析单条视频是否声明原创（单条布尔值优先，其次批量开关与文件名规则）
+   */
+  function resolveTaskOriginal(video, settings) {
+    if (typeof video?.declareOriginal === 'boolean') return video.declareOriginal;
+    return shouldDeclareOriginal(video?.name, settings);
+  }
+
+  /**
+   * 解析单条视频的活动/星图任务名：
+   * 1) 单条显式指定 platformActivity 或 activity（空串/null 表示明确不参加活动）
+   * 2) 批量 customActivity / splitActivity
+   * 3) 文件名自动解析（视频号在文件名含“原创”且非自定义时跳过活动）
+   */
+  function resolveTaskActivity(video, settings, platform) {
+    const platformKey = platform + 'Activity';
+    if (video && Object.prototype.hasOwnProperty.call(video, platformKey) && video[platformKey] !== undefined) {
+      const val = video[platformKey];
+      return typeof val === 'string' && val.trim() ? val.trim() : null;
+    }
+    if (video && Object.prototype.hasOwnProperty.call(video, 'activity') && video.activity !== undefined) {
+      const val = video.activity;
+      return typeof val === 'string' && val.trim() ? val.trim() : null;
+    }
+    const batchCustom = customActivityName(settings, platform);
+    if (batchCustom !== null) return batchCustom;
+    if (platform === 'douyin') return parseTaskFromName(video?.name)?.searchTerm || null;
+    const info = parseWeixinVideoName(video?.name);
+    return info.isOriginal ? null : info.activityName;
+  }
+
+  /**
+   * 解析单条视频是否自动点击发布（false 时上传并填完所有内容后保留页面等待人工确认）
+   */
+  function resolveTaskAutoPublish(video, settings) {
+    if (typeof video?.autoPublish === 'boolean') return video.autoPublish;
+    if (typeof settings?.autoPublish === 'boolean') return settings.autoPublish;
+    return true;
+  }
+
+  /**
    * 格式化 Date 对象为 YYYY-MM-DD HH:MM
    */
   function formatDateTime(date) {
@@ -223,6 +313,15 @@
       const nextStepMin = () => 40 + Math.floor(randomFn() * 49);
 
       let scheduledTime = null;
+      // 若单条任务已显式指定定时时间（如 AI Agent 逐条定制），尊重单条设定并推进游标
+      if (typeof task.scheduledTime === 'string' && task.scheduledTime.trim()) {
+        const parsedTask = parseDateTimeStr(task.scheduledTime);
+        if (parsedTask) {
+          cursorByPlatform[p] = parsedTask.timestamp;
+          scheduledTime = parsedTask.formatted;
+          return { ...task, scheduledTime };
+        }
+      }
       if (scheduledPublish) {
         if (idx === 0) {
           if (parsedBase) {
@@ -235,7 +334,7 @@
           cursorByPlatform[p] = (cursorByPlatform[p] ?? alignedNowMs) + nextStepMin() * 60000;
         }
         scheduledTime = formatDateTime(new Date(cursorByPlatform[p]));
-      } else if (p === 'weixin' && total > 1) {
+      } else if (p === 'weixin' && total > 1 && task.scheduledTime !== null) {
         // 视频号未勾选定时发布但有多条视频时：首条立即发布，第 2 条起顺序顺延 40~88 分钟
         if (idx === 0) {
           cursorByPlatform[p] = alignedNowMs;
@@ -298,6 +397,13 @@
     taskKey,
     publishTasks,
     topicText,
+    normalizeTopicsField,
+    resolveVideoFilePath,
+    resolveTaskTitle,
+    resolveTaskDescription,
+    resolveTaskOriginal,
+    resolveTaskActivity,
+    resolveTaskAutoPublish,
     formatDateTime,
     parseDateTimeStr,
     parsePickerYearMonth,

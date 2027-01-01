@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $release = 'win_app\build\windows\x64\runner\Release'
 $version = (Get-Content -Raw -Encoding utf8 chrome-extension\manifest.json | ConvertFrom-Json).version
 
@@ -57,7 +57,10 @@ Write-Host 'Verified 10 Windows icon sizes from 16 to 256 px'
 & "$installed\video-folder-picker.exe" --check
 if ($LASTEXITCODE) { throw 'Cannot initialize Windows folder dialog' }
 $env:VPE_TEST_SERVER_DIR = "$assets\local-server"
+foreach ($file in 'agent.js','mcp-server.js') {
+    if (!(Test-Path "$assets\local-server\$file")) { throw "Missing local-server file: $file" }
+}
 & "$installed\node.exe" scripts/check-assets.mjs --installed "$assets\chrome-extension"
 if ($LASTEXITCODE) { throw 'Installed extension mismatch' }
-& "$installed\node.exe" --test tests/server.test.js
-if ($LASTEXITCODE) { throw 'Installed server test failed' }
+& "$installed\node.exe" --test tests/server.test.js tests/agent.test.js
+if ($LASTEXITCODE) { throw 'Installed server/agent test failed' }

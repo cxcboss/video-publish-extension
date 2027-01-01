@@ -75,9 +75,43 @@ class ServerManager: ObservableObject {
     var serverDir: String { (sourceRoot as NSString).appendingPathComponent("local-server") }
     var extSource: String { (sourceRoot as NSString).appendingPathComponent("chrome-extension") }
     var extensionDest: String { support.appendingPathComponent("chrome-extension").path }
+    var dataDirURL: URL { support.appendingPathComponent("local-server") }
+    var agentTokenFileURL: URL { dataDirURL.appendingPathComponent("agent_token.json") }
     var logDirURL: URL { support.appendingPathComponent("logs") }
     var logFileURL: URL { logDirURL.appendingPathComponent("server.log") }
     var canEditPort: Bool { !isRunning && !hasManagedProcess }
+
+    func resolveNodePath() -> String? {
+        if let bundled = bundledNode { return bundled.path }
+        let nodePaths = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+        return nodePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// 构造供 AI 工具（Claude/Codex/OpenCode）使用的标准 MCP 连接参数
+    func buildMCPSpec() throws -> MCPConnectionSpec {
+        guard let nodePath = resolveNodePath() else {
+            throw AIConfigError.missingRuntime("未找到 Node.js 运行环境")
+        }
+        let mcpScript = (serverDir as NSString).appendingPathComponent("mcp-server.js")
+        guard FileManager.default.fileExists(atPath: mcpScript) else {
+            throw AIConfigError.missingRuntime("未找到桥接脚本 mcp-server.js")
+        }
+        try FileManager.default.createDirectory(at: dataDirURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: logDirURL, withIntermediateDirectories: true)
+        try AIConfigManager.ensureAgentTokenFile(at: agentTokenFileURL)
+        return MCPConnectionSpec(
+            nodePath: nodePath,
+            mcpScriptPath: mcpScript,
+            env: [
+                "PORT": String(port),
+                "VPE_AGENT_TOKEN_FILE": agentTokenFileURL.path,
+                "VPE_HISTORY_FILE": dataDirURL.appendingPathComponent("publish_history.json").path,
+                "VPE_RETRY_FILE": dataDirURL.appendingPathComponent("retry_queue.json").path,
+                "VPE_EXTENSION_DIR": extensionDest,
+                "VPE_LOG_DIR": logDirURL.path
+            ]
+        )
+    }
 
     init() {
         let saved = UserDefaults.standard.integer(forKey: Self.portDefaultsKey)
@@ -183,14 +217,14 @@ class ServerManager: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["PORT"] = String(currentPort)
         env["VPE_EXTENSION_DIR"] = extensionDest
-        if hasBundledRuntime {
-            // App 可从只读磁盘映像运行。历史和队列始终留在可写的用户目录。
-            let dataDir = support.appendingPathComponent("local-server")
-            do { try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true) }
-            catch { serverError = error.localizedDescription; return }
-            env["VPE_HISTORY_FILE"] = dataDir.appendingPathComponent("publish_history.json").path
-            env["VPE_RETRY_FILE"] = dataDir.appendingPathComponent("retry_queue.json").path
-        }
+        env["VPE_LOG_DIR"] = logDirURL.path
+        env["VPE_AGENT_TOKEN_FILE"] = agentTokenFileURL.path
+        do { try FileManager.default.createDirectory(at: dataDirURL, withIntermediateDirectories: true) }
+        catch { serverError = error.localizedDescription; return }
+        _ = try? AIConfigManager.ensureAgentTokenFile(at: agentTokenFileURL)
+        // 无论打包态还是开发态，历史与重发队列均统一存于用户目录，与 MCP 桥接完全一致
+        env["VPE_HISTORY_FILE"] = dataDirURL.appendingPathComponent("publish_history.json").path
+        env["VPE_RETRY_FILE"] = dataDirURL.appendingPathComponent("retry_queue.json").path
         task.environment = env
 
         let pipe = Pipe()
@@ -252,9 +286,9 @@ class ServerManager: ObservableObject {
             return
         }
 
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkStatus() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkStatus() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { [weak self] in self?.checkStatus() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkStatus() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkStatus() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.checkStatus() }
     }
 
     func stopServer() {

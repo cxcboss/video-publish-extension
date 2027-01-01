@@ -355,7 +355,7 @@ class WeixinPublisher {
 
     // ── 步骤3: 上传视频 ──
     step('获取视频文件...');
-    let file = await this.getVideoFile(videoPath, video.name);
+    let file = await this.getVideoFile(videoPath, video.name, video);
     if (!file) throw new Error('无法获取视频文件');
     const fileSize = file.size;
     const fileSizeMB = fileSize / (1024 * 1024);
@@ -391,7 +391,9 @@ class WeixinPublisher {
     const step = (msg) => console.log(`${this.logPrefix()} [${videoIndex+1}/${totalVideos}] ${msg}`);
     const progress = (msg) => this.notifyProgress(msg, videoIndex + 1, totalVideos, 'publishing');
 
-    const fullDescription = VPEPure.topicText(settings);
+    const fullDescription = VPEPure.resolveTaskDescription(video, settings, false);
+    const customTitle = VPEPure.resolveTaskTitle(video);
+    const autoPublish = VPEPure.resolveTaskAutoPublish(video, settings);
     if (this.aborted) return;
 
     // ── 填写描述（带重试） ──
@@ -415,8 +417,8 @@ class WeixinPublisher {
     step(`位置设置${locOk ? '成功' : '失败（已跳过）'}`);
     if (this.aborted) return;
 
-    // ── 选择活动 ──
-    const activityName = VPEPure.customActivityName(settings, 'weixin') ?? (videoInfo.isOriginal ? null : videoInfo.activityName);
+    // ── 选择活动（优先单条定制，其次批量自定义，其次文件名规则） ──
+    const activityName = VPEPure.resolveTaskActivity(video, settings, 'weixin');
     if (activityName) {
       step(`选择活动: ${activityName}`);
       progress('选择活动...');
@@ -427,8 +429,17 @@ class WeixinPublisher {
       console.log(`${this.logPrefix()} 视频文件名包含"原创"，跳过活动选择`);
     }
 
-    // ── 声明原创 ──
-    if (VPEPure.shouldDeclareOriginal(video.name, settings)) {
+    // ── 如单条任务指定了标题，在活动选择之后填写短标题，避免被活动步骤的清除兜底覆盖 ──
+    if (customTitle) {
+      step(`填写短标题: ${customTitle}`);
+      progress('填写短标题...');
+      const titleOk = await this.fillShortTitle(customTitle);
+      step(`短标题填写${titleOk ? '成功' : '未命中输入框（已继续）'}`);
+      if (this.aborted) return;
+    }
+
+    // ── 声明原创（支持单条布尔覆盖） ──
+    if (VPEPure.resolveTaskOriginal(video, settings)) {
       step('声明原创...');
       progress('声明原创...');
       const origOk = await this.declareOriginal();
@@ -436,14 +447,18 @@ class WeixinPublisher {
       step('原创声明成功');
     }
 
-    // ── 定时发布 ──
+    // ── 定时发布（支持单条指定定时时间、整批定时或多视频自动顺延） ──
     const position = video.platformIndex ?? videoIndex;
     const count = video.platformTotal ?? totalVideos;
-    const needSchedule = settings.scheduledPublish || (count > 1 && position >= 1);
+    const needSchedule = Boolean(
+      video.scheduledTime ||
+      settings.scheduledPublish ||
+      (count > 1 && position >= 1 && video.scheduledTime !== null)
+    );
     if (needSchedule) {
       step('设置定时发布...');
       progress('设置定时发布...');
-      const schedOk = await this.setScheduledPublish(position, count, settings.scheduledPublish === true);
+      const schedOk = await this.setScheduledPublish(position, count, settings.scheduledPublish === true, video.scheduledTime || null);
       await this.closeAllPickers();
       if (schedOk === false) {
         throw new Error('定时发布时间设置失败，已中止以防按错误时间发表');
@@ -452,6 +467,18 @@ class WeixinPublisher {
       if (this.aborted) return;
     } else {
       this.syncExpectedTimestamp(null, null);
+    }
+
+    // ── 草稿确认模式：填完所有字段后保留页面不点击发表 ──
+    if (!autoPublish) {
+      step('草稿确认模式：已上传并填完全部表单内容，保留页面等待人工确认发表');
+      this.notifyProgress('已填好待人工确认', videoIndex + 1, totalVideos, 'done');
+      this.reportPublishDone(videoIndex, video.name, {
+        status: 'draft_ready',
+        videoPath: video.videoDir || '',
+        scheduled: !!needSchedule
+      });
+      return;
     }
 
     // ── 点击发布 ──
@@ -611,7 +638,7 @@ class WeixinPublisher {
 
     const videoInfo = this.parseVideoName(video.name);
 
-    let file = await this.getVideoFile(videoPath, video.name);
+    let file = await this.getVideoFile(videoPath, video.name, video);
     if (!file) {
       throw new Error('无法获取视频文件');
     }
@@ -638,11 +665,8 @@ class WeixinPublisher {
     await this.fillFormAfterUpload({ video, videoInfo, settings, videoIndex, totalVideos });
   }
 
-  async getVideoFile(videoPath, videoName) {
-    const sep = videoPath.includes('\\') && !videoPath.includes('/') ? '\\' : '/';
-    const fullPath = (videoPath.endsWith('/') || videoPath.endsWith('\\'))
-      ? `${videoPath}${videoName}`
-      : `${videoPath}${sep}${videoName}`;
+  async getVideoFile(videoPath, videoName, video = null) {
+    const fullPath = VPEPure.resolveVideoFilePath(video || { name: videoName }, videoPath);
 
     try {
       const base = await this.serverBaseUrl();
@@ -1070,6 +1094,46 @@ class WeixinPublisher {
     return false;
   }
 
+  /**
+   * 填写视频号短标题（当单条任务显式指定 title 时调用）
+   */
+  async fillShortTitle(title) {
+    if (!title) return true;
+    const shadow = this.getWujieShadow();
+    const roots = [shadow, document].filter(Boolean);
+    let target = null;
+    for (const root of roots) {
+      for (const input of root.querySelectorAll('input[type="text"], input:not([type]), [contenteditable="true"]')) {
+        if (!this.isElementVisible(input)) continue;
+        const placeholder = (input.placeholder || input.getAttribute('data-placeholder') || '').trim();
+        if (placeholder.includes('概括视频主要内容') ||
+            placeholder.includes('填写短标题') ||
+            placeholder.includes('字数建议') ||
+            placeholder.includes('短标题') ||
+            placeholder.includes('6-16个字符')) {
+          target = input;
+          break;
+        }
+      }
+      if (target) break;
+    }
+    if (!target) return false;
+
+    target.focus();
+    await this.delay(80);
+    if (target.contentEditable === 'true') {
+      target.textContent = title;
+    } else {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(target, title);
+      else target.value = title;
+    }
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    target.blur();
+    return true;
+  }
+
   async clearShortTitleInput() {
     console.log(`${this.logPrefix()} 尝试清除短标题输入框...`);
     
@@ -1136,8 +1200,8 @@ class WeixinPublisher {
    * 2. UI 选完日期与时间后严格校验外层输入框文本等于目标时间且无 .pub-time-err-tip 报错
    * 3. 同步写入 expectedTimestamp 到 background，在 post_create 请求阶段提供第二道 effectiveTime 兜底
    */
-  async setScheduledPublish(videoIndex, totalVideos, firstVideoScheduled = false) {
-    const rawScheduledTime = await this.getScheduledTime(videoIndex, firstVideoScheduled);
+  async setScheduledPublish(videoIndex, totalVideos, firstVideoScheduled = false, explicitScheduledTime = null) {
+    const rawScheduledTime = explicitScheduledTime || await this.getScheduledTime(videoIndex, firstVideoScheduled);
     console.log(`${this.logPrefix()} 原始计划发布时间:`, rawScheduledTime);
 
     if (videoIndex === 0 && rawScheduledTime) {
