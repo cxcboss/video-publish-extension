@@ -515,27 +515,28 @@ function handleRuntimeMessage(message, sender, sendResponse) {
       break;
     }
     case 'beginSubmit': {
-      // 同一发布页可能有多个 iframe。最终点击之前先占用本次提交，避免超时与点击同时发生。
+      // 同一发布页可能有多个 iframe。最终点击之前在内存中同步占用本次提交并立即回复，
+      // 异步落盘 last_queue 不再阻塞 sendResponse，防止存储波动或异步通道异常卡死点击发表。
       const run = publishState;
       const tabId = sender.tab?.id;
       if (!tabId || !isCurrent(run, tabId) || _doneLock || message.videoIndex !== run.currentIndex ||
           run.clickedPublish || STAGE_CLICKED_OR_AFTER.includes(run.stage)) {
         sendResponse(false);
-        return;
+        return false;
       }
       run.submittingFrame = sender.frameId;
       run.stage = 'submitting';
       startPublishTimeout();
-      updateLastQueueStatus(run.videos[run.currentIndex], 'submitted').then(() =>
-        sendResponse(isCurrent(run, tabId) && !_doneLock && run.stage === 'submitting'));
-      return true;
+      updateLastQueueStatus(run.videos[run.currentIndex], 'submitted');
+      sendResponse(true);
+      return false;
     }
     case 'waitForStep':
       // 隐藏页面的短定时器可能被合并。仅为本次任务的页面等待，不改变平台的计时器。
       if (!isCurrent(publishState, sender.tab?.id) || !sender.tab ||
           !Number.isFinite(message.ms) || message.ms < 0 || message.ms > 5000) {
         sendResponse(false);
-        return;
+        return false;
       }
       sleep(message.ms).then(() => sendResponse(isCurrent(publishState, sender.tab.id)));
       return true;
@@ -594,11 +595,16 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     case 'getStage':
       sendResponse({ stage: publishState.stage, currentIndex: publishState.currentIndex });
       break;
+    case 'progressUpdate':
+      // 进度广播仅供侧边栏 popup 消费，后台不响应且必须立刻返回 false 释放消息通道
+      return false;
   }
-  return true;
+  // 所有需要异步 sendResponse 的分支均已各自显式 return true；此处返回 false 杜绝僵尸通道泄漏
+  return false;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.action === 'progressUpdate') return false;
   // MV3 Service Worker 休眠被消息（如大视频上传 >30s 后的 beginSubmit / weixinPublishDone）唤醒时，
   // 必须先等待从 chrome.storage.session 恢复 publishState，防止误判 isPublishing=false 拒绝提交或吞掉完成信号！
   if (!_restoreDone) {

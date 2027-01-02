@@ -95,6 +95,20 @@ module.exports = async function testTopicFields(context, extension) {
       p.aborted = false;
       grant = true;
       await click();
+      // 验证传统回调模式 sendMessage（返回 undefined，通过 callback 回传 true）以及无响应超时保护
+      window.chrome.runtime = {
+        sendMessage: (msg, cb) => {
+          if (msg.action === 'beginSubmit' && typeof cb === 'function') setTimeout(() => cb(true), 10);
+        }
+      };
+      p.aborted = false;
+      p.clickedPublish = false;
+      await click();
+      const callbackClicked = clicks === 2;
+      window.chrome.runtime = { sendMessage: () => {} }; // 模拟永不回复
+      const timeoutRes = await p.sendRuntimeMessage({ action: 'beginSubmit', videoIndex: 3 }, 60);
+      if (!callbackClicked) throw Error('回调模式 beginSubmit 未能触发点击');
+      if (!timeoutRes.timedOut) throw Error('sendRuntimeMessage 无响应时未触发超时保护');
       disabledDecoy.remove();
       submit.remove();
       if (decoyClicks !== 0) throw Error('误点了前置禁用态发表按钮');
@@ -116,7 +130,7 @@ module.exports = async function testTopicFields(context, extension) {
       return { calls, searches, originalCount, stopped, clicks, denied, focused: document.hasFocus(), hidden: document.hidden };
     }, { platform, custom });
     assert.equal(results.denied, true);
-    assert.equal(results.clicks, 1);
+    assert.equal(results.clicks, 2);
     assert.equal(results.focused, false);
     assert.equal(results.stopped, true);
     const taskText = platform === 'douyin' ? '#抖音小游戏' : defaultText;

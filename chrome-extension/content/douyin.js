@@ -653,7 +653,15 @@ class DouyinPublisher {
     }, waitOptions);
 
     if (!button || this.aborted || !button.isConnected || this.isButtonDisabled(button)) return false;
-    if (!await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex }) || this.aborted) {
+    const submitRes = await this.sendRuntimeMessage({ action: 'beginSubmit', videoIndex }, 3000);
+    if (this.aborted) return false;
+    if (!submitRes.ok) {
+      const reason = submitRes.timedOut ? '后台提交锁响应超时(3s)' : `后台提交锁通信异常(${submitRes.error || '未知'})`;
+      console.error(`${this.logPrefix()} ${reason}，中止本次点击以防卡死`);
+      throw new Error(reason);
+    }
+    if (!submitRes.value) {
+      console.warn(`${this.logPrefix()} beginSubmit 被后台明确拒绝 (granted=${submitRes.value})，停止本次提交`);
       this.aborted = true;
       return false;
     }
@@ -1072,11 +1080,45 @@ class DouyinPublisher {
     return true;
   }
 
+  /**
+   * 带硬超时且同时兼容回调模式与测试 Promise 桩的 runtime.sendMessage 封装，彻底杜绝无回音死等
+   */
+  sendRuntimeMessage(payload, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => done({ ok: false, timedOut: true, value: undefined }), timeoutMs);
+      try {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+          done({ ok: false, error: 'runtime unavailable', value: undefined });
+          return;
+        }
+        const maybePromise = chrome.runtime.sendMessage(payload, (response) => {
+          const err = chrome.runtime?.lastError;
+          if (err) done({ ok: false, error: err.message, value: undefined });
+          else done({ ok: true, value: response });
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            (val) => done({ ok: true, value: val }),
+            (err) => done({ ok: false, error: err?.message || String(err), value: undefined })
+          );
+        }
+      } catch (err) {
+        done({ ok: false, error: err?.message || String(err), value: undefined });
+      }
+    });
+  }
+
   async delay(ms) {
     if (document.hidden && ms <= 5000) {
-      try {
-        if (await chrome.runtime.sendMessage({ action: 'waitForStep', ms })) return;
-      } catch (_) {}
+      const res = await this.sendRuntimeMessage({ action: 'waitForStep', ms }, Math.max(ms + 1500, 2000));
+      if (res.ok && res.value) return;
     }
     return new Promise(resolve => setTimeout(resolve, ms));
   }

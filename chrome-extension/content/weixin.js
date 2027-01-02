@@ -1876,23 +1876,37 @@ class WeixinPublisher {
 
     if (readyBtn) {
       const text = (readyBtn.textContent || '').trim();
-      console.log(`${this.logPrefix()} 发表按钮已就绪，点击:`, text);
+      console.log(`${this.logPrefix()} 发表按钮已就绪，准备提交:`, text);
       // 点击发表前先释放定时输入框等残留焦点
       try {
         this.getWujieShadow()?.activeElement?.blur?.();
         if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.();
       } catch (_) {}
       readyBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-      await this.delay(150);
+      // 点击前短等待直接使用页面本地定时器，不经后台 waitForStep 跨进程转发，杜绝切后台挂死
+      await new Promise(resolve => setTimeout(resolve, 150));
 
-      if (this.aborted) return;
+      if (this.aborted) {
+        console.warn(`${this.logPrefix()} 点击发表前检测到已中止，跳过提交`);
+        return;
+      }
       if (!readyBtn.isConnected || this.isButtonDisabled(readyBtn)) {
         throw new Error('发布按钮暂不可用');
       }
-      // 保留 v2.11.0 并发框架提交锁：先向 background 申请提交权，防止多框架重复点击或与超时竞态
-      const granted = await chrome.runtime.sendMessage({ action: 'beginSubmit', videoIndex });
-      if (!granted || this.aborted) {
-        console.warn(`${this.logPrefix()} beginSubmit 未获批准 (granted=${granted}, aborted=${this.aborted})，停止本次提交`);
+      // 保留并发框架提交锁：使用兼容全部 Chromium 内核的回调模式 + 3 秒硬超时，绝不永久挂死
+      console.log(`${this.logPrefix()} 向后台申请提交锁(beginSubmit, videoIndex=${videoIndex})...`);
+      const submitRes = await this.sendRuntimeMessage({ action: 'beginSubmit', videoIndex }, 3000);
+      if (this.aborted) {
+        console.warn(`${this.logPrefix()} 等待提交锁期间收到中止信号，跳过点击`);
+        return;
+      }
+      if (!submitRes.ok) {
+        const reason = submitRes.timedOut ? '后台提交锁响应超时(3s)' : `后台提交锁通信异常(${submitRes.error || '未知'})`;
+        console.error(`${this.logPrefix()} ${reason}，中止本次点击以防卡死`);
+        throw new Error(reason);
+      }
+      if (!submitRes.value) {
+        console.warn(`${this.logPrefix()} beginSubmit 被后台明确拒绝 (granted=${submitRes.value})，停止本次提交`);
         this.aborted = true;
         return;
       }
@@ -2031,11 +2045,45 @@ class WeixinPublisher {
     } catch (_) {}
   }
 
+  /**
+   * 带硬超时且同时兼容回调模式与测试 Promise 桩的 runtime.sendMessage 封装，彻底杜绝无回音死等
+   */
+  sendRuntimeMessage(payload, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => done({ ok: false, timedOut: true, value: undefined }), timeoutMs);
+      try {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+          done({ ok: false, error: 'runtime unavailable', value: undefined });
+          return;
+        }
+        const maybePromise = chrome.runtime.sendMessage(payload, (response) => {
+          const err = chrome.runtime?.lastError;
+          if (err) done({ ok: false, error: err.message, value: undefined });
+          else done({ ok: true, value: response });
+        });
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(
+            (val) => done({ ok: true, value: val }),
+            (err) => done({ ok: false, error: err?.message || String(err), value: undefined })
+          );
+        }
+      } catch (err) {
+        done({ ok: false, error: err?.message || String(err), value: undefined });
+      }
+    });
+  }
+
   async delay(ms) {
     if (document.hidden && ms <= 5000) {
-      try {
-        if (await chrome.runtime.sendMessage({ action: 'waitForStep', ms })) return;
-      } catch (_) {}
+      const res = await this.sendRuntimeMessage({ action: 'waitForStep', ms }, Math.max(ms + 1500, 2000));
+      if (res.ok && res.value) return;
     }
     return new Promise(resolve => setTimeout(resolve, ms));
   }

@@ -5,6 +5,18 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本规范（见 [docs/RELEASING.md](docs/RELEASING.md)）。
 
+## [2.13.2] - 2027-01-02
+
+> **更新范围**：关键稳定性修复（Chrome 插件 + Mac/Windows 同步打包）。根治部分 Windows 浏览器环境下在「发表按钮已就绪，点击: 发表」后卡死不点发表的问题。
+
+### 严重 Bug 修复
+
+1. **修复后台消息监听器默认 `return true` 导致进度广播泄漏大量挂起通道**
+   - `background.js` 处理 `progressUpdate` 及同步响应消息时不再无条件 `return true;`，杜绝僵尸 IPC 通道堆积拖死后续消息。
+2. **提交锁 `beginSubmit` 改为零阻塞同步秒回，并升级双端跨进程通信为回调+硬超时模式**
+   - `background.js` 的 `beginSubmit` 在内存中完成防重锁定后立即同步 `sendResponse(true)`，`updateLastQueueStatus` 改在后台异步落盘不阻塞点击。
+   - `weixin.js` 与 `douyin.js` 新增统一 `sendRuntimeMessage(payload, timeoutMs)`（同时兼容传统回调模式、Promise 桩与硬超时保护），彻底消除无回音永久死等；点击发表前 150ms 改用本地定时器，避免切后台时走 `waitForStep` 挂死；补充完整提交锁诊断日志。
+
 ## [2.13.1] - 2027-01-01
 
 > **更新范围**：稳定性热修复（Chrome 插件 + 本地历史页样式 + Mac/Windows 同步打包）。根治视频号大视频/慢网场景下“表单全部填好但停在「点击发布...」不点发表”以及“莫名触发重试 1 次”问题。

@@ -220,6 +220,7 @@ test('重复提交请求只允许当前标签页的一个框架点击，随后�
     { action: 'beginSubmit', videoIndex: 0 }, { tab: { id }, frameId }, resolve));
   assert.equal(await submit(41, 0), false);
   assert.deepEqual(await Promise.all([submit(42, 1), submit(42, 2)]), [true, false]);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(storage._vpe_last_queue.statuses['A.mp4'], 'submitted');
   listeners.message({ action: 'douyinPublishDone', status: 'failed' }, { tab: { id: 42 }, frameId: 2 }, () => {});
   await context.handlePublishTimeout();
@@ -483,4 +484,8 @@ test('MV3 Service Worker 休眠被 beginSubmit / weixinPublishDone 唤醒时必�
   const state = vm.runInContext('publishState', context);
   assert.equal(state.stage, 'submitting');
   assert.equal(state.submittingFrame, 0);
+
+  // progressUpdate 仅供侧边栏消费，后台必须返回 false 释放消息通道，不可返回 true 造成僵尸通道泄漏
+  const keepProgressChannel = listeners.message({ action: 'progressUpdate', step: '点击发布...' }, { tab: { id: 88 } }, () => {});
+  assert.equal(keepProgressChannel, false, 'progressUpdate 不应占用后台异步回复通道');
 });
